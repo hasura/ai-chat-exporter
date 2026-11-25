@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Chat Exporter demo (invented data)</title>
+<style>
+  html { --bg: #efede6; --text: #1f1e1d; --muted: #5f5d57; --line: rgba(31, 30, 29, 0.14); --card: #faf9f5; --accent: #c6613f; color-scheme: light; }
+  html[data-mode="dark"] { --bg: #141413; --text: #f3f1ea; --muted: #a8a59c; --line: rgba(255, 255, 255, 0.14); --card: #1f1e1d; --accent: #d97757; color-scheme: dark; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  #stage { position: fixed; top: 0; bottom: 0; left: 0; right: 440px; padding: 56px 64px 40px; display: flex; flex-direction: column; gap: 20px; overflow: hidden; }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 650; font-size: 18px; letter-spacing: -0.01em; }
+  .brand img { width: 36px; height: 36px; }
+  h1 { margin: 36px 0 0; font-size: 46px; line-height: 1.08; letter-spacing: -0.025em; font-weight: 700; max-width: 14em; text-wrap: balance; }
+  .sub { margin: 0; font-size: 19px; line-height: 1.5; color: var(--muted); max-width: 30em; }
+  .chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  .chip { border: 1px solid var(--line); background: var(--card); border-radius: 99px; padding: 8px 14px; font-size: 14px; font-weight: 550; }
+  .tree { margin: 8px 0 0; padding: 18px 20px; border: 1px solid var(--line); background: var(--card); border-radius: 12px; font: 13.5px/1.55 "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace; align-self: flex-start; }
+  .fine { margin: auto 0 0; font-size: 13px; color: var(--muted); }
+  body.tile #stage { right: 0; padding: 0; align-items: center; justify-content: center; gap: 14px; text-align: center; }
+  body.tile .brand { font-size: 26px; gap: 14px; }
+  body.tile .brand img { width: 56px; height: 56px; }
+  .tileline { margin: 0; font-size: 17px; color: var(--muted); max-width: 16em; line-height: 1.35; }
+</style>
+</head>
+<body>
+<main id="stage"></main>
+<script src="/demo.js"></script>
+</body>
+</html>
