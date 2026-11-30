@@ -3,6 +3,8 @@
 A browser extension that downloads your claude.ai data as one zip. It scans your account first,
 shows what it found, and exports only what you tick.
 
+**[Install from the Chrome Web Store](https://chromewebstore.google.com/detail/pfpciddljepfendbhepeopimnobgmdfh)**
+
 It is read-only. It lists and downloads; it never sends a message, edits or deletes anything.
 It requests data only from claude.ai, from your own signed-in tab, and writes it to a file on your
 computer. Nothing is sent to the authors or to anyone else. See [PRIVACY.md](PRIVACY.md).
@@ -24,6 +26,11 @@ Anthropic also has its own export, under Settings > Privacy > Export data
 ([help article](https://privacy.claude.com/en/articles/9450526-how-can-i-export-my-claude-data)).
 
 ## Install (Chrome, Edge, Brave, Arc)
+
+Install it from the [Chrome Web Store](https://chromewebstore.google.com/detail/pfpciddljepfendbhepeopimnobgmdfh) and pin "AI Chat Exporter" from the
+puzzle-piece menu so its button is visible. The store version updates itself.
+
+### Install manually
 
 1. Build it (see below) or unzip a release. You get a folder that contains `manifest.json`.
 2. Open `chrome://extensions`.
@@ -105,7 +112,8 @@ install note that goes into the extension zip.
 
 ## Store listing material
 
-`store/` holds what a Chrome Web Store listing needs: `listing.md` (texts), `privacy-practices.md`
+The extension is published on the [Chrome Web Store](https://chromewebstore.google.com/detail/pfpciddljepfendbhepeopimnobgmdfh).
+`store/` holds what its listing needs: `listing.md` (texts), `privacy-practices.md`
 (answers for the dashboard's privacy tab), and `screenshots/`. The screenshots are made from a demo
 page that runs the real panel on invented data:
 
