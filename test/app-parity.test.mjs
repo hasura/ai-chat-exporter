@@ -59,6 +59,10 @@ async function fakeFetch(input, init = {}) {
     return ok({ cursor: '', entries: [] });
   }
   if (p === '/v1/code/project-conversions' && q.get('channel_id') === WORK) return ok({ data: [{ conversation_uuid: 'chat-moved', name: 'Moved chat' }] });
+  // Project memory, the way the project's Memory settings page reads it: the list, then each file.
+  if (p === `/v1/code/memory/channel/${WORK}/memories`) return ok({ data: [{ id: 'mem_1', path: '/MEMORY.md' }, { id: 'mem_2', path: '/notes/plan.md' }] });
+  if (p.startsWith(`/v1/code/memory/channel/${WORK}/memories/`)) { const mid = p.split('/').pop(); return ok({ memory: { id: mid, path: mid === 'mem_1' ? '/MEMORY.md' : '/notes/plan.md', content: `text of ${mid}` } }); }
+  if (p === '/api/auth/sessions/list-active') return ok({ sessions: [{ created_at: '2026-12-18T06:12:14Z', device: 'Chrome on Mac' }] });
   if (p === `/v1/code/agents/${AGENT}`) return ok({ agent: { id: AGENT, display_name: 'Channel Root', memory_store_id: 'memstore_01X' } });
   // Routines answer only with their beta flag, the way claude.ai asks.
   if (p === '/v1/code/triggers') {
@@ -99,8 +103,8 @@ const table = [
   ['Library list of Artifacts and Docs', () => /Audit page/.test(text(/^Example\/library\/artifacts\.json$/)) && /Plan doc/.test(text(/^Example\/library\/artifacts\.json$/))],
   ['Starter project "How to use Claude" with its doc', () => has(/^Example\/projects\/How to use Claude \[.*Getting started/)],
   ['Chats moved into a project', () => has(/^Example\/chats\/.*Moved chat/) && /chat-moved/.test(text(new RegExp(`${W.source}.*moved-chats\\.json$`)))],
-  // Project memory: claude.ai's pages show no request for it, so the export says it is missing.
-  ['Project memory (or a note saying it was not available)', () => has(new RegExp(`${W.source}.*project-memory\\.json$`)) || manifest.not_available.some((x) => /Project memory: Work project/.test(x.item))],
+  ['Project memory files with their text', () => files.get(names.find((n) => W.test(n) && n.endsWith('/memory/MEMORY.md'))) === 'text of mem_1' && files.get(names.find((n) => W.test(n) && n.endsWith('/memory/notes/plan.md'))) === 'text of mem_2'],
+  ['Sign-in history (where you are signed in)', () => /Chrome on Mac/.test(text(/^Example\/settings\/signed-in-sessions\.json$/))],
 ];
 const rows = table.map(([what, check]) => [what, !!check()]);
 console.log(rows.map(([w, r]) => `  ${r ? 'ok  ' : 'MISS'}  ${w}`).join('\n'));

@@ -67,7 +67,8 @@ async function fakeFetch(input, init = {}) {
   if (p === `/v1/code/channels/${CHAN}/timeline`) return ok({ data: [{ id: 'cmsg_1', text: 'hi' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000' }] });
   if (p === '/v1/code/sessions/session_unlisted00000000000') return ok({ response_shape: { id: 'cse_unlisted00000000000', title: 'Thread the list left out', created_at: '2026-12-01T11:00:00Z', created_for_hearth_channel_id: CHAN } });
   if (p === '/v1/code/sessions/session_coord0000000000000') return ok({ id: 'cse_coord0000000000000', title: 'Ambient' });
-  if (p === `/v1/code/memory/channel/${CHAN}`) return ok({ files: [] });
+  if (p === `/v1/code/memory/channel/${CHAN}/memories`) return ok({ data: [{ id: 'mem_1', path: '/MEMORY.md' }] });
+  if (p === `/v1/code/memory/channel/${CHAN}/memories/mem_1`) return ok({ id: 'mem_1', path: '/MEMORY.md', content: '# Notes' });
   if (p === '/v1/code/triggers') return ok({ data: [{ id: 'trig_1', name: 'Nightly report' }] });
   if (p === `/v1/environment_providers/private/organizations/${ORG}/environments`) return ok({ environments: [{ id: 'env_1', name: 'Default' }] });
   if (p === '/api/frame/artifacts') return ok({ artifacts: q.get('cursor') ? [] : [{ uuid: 'art-1', title: 'PR audit', updated_at: '2026-12-01T00:00:00Z' }] });
@@ -103,7 +104,7 @@ const manifest = await new Exporter({ client, scan, selection: sel, zip }).run()
 assert.deepEqual(manifest.failed, []);
 const names = [...files.keys()];
 const base = `Personal/projects-with-threads/My & project [${CHAN.slice(5, 13)}]`;
-for (const n of ['project.json', 'project-details.json', 'project-memory.json', 'timeline.json', 'project-chat.md', 'project-chat/thread.md', 'project-chat/events.jsonl']) assert.ok(names.includes(`${base}/${n}`), `${base}/${n}`);
+for (const n of ['project.json', 'project-details.json', 'memory/memory.json', 'memory/MEMORY.md', 'timeline.json', 'project-chat.md', 'project-chat/thread.md', 'project-chat/events.jsonl']) assert.ok(names.includes(`${base}/${n}`), `${base}/${n}`);
 const threadMd = names.find((n) => n.startsWith(`${base}/threads/`) && n.includes('Fix Safari') && n.endsWith('/thread.md'));
 assert.ok(threadMd, 'thread folder');
 const md = files.get(threadMd);
@@ -128,6 +129,7 @@ assert.ok(names.includes('Personal/settings/routine-runs.json'));
 assert.ok(names.includes('Personal/library/frames.json'));
 assert.ok(names.some((n) => /^Personal\/library\/items\/Notes doc/.test(n)), 'an item only in the compact library list is exported');
 assert.ok(manifest.not_available.some((x) => x.item === 'Project memory: Claude'), 'project memory that cannot be read is recorded');
+assert.equal(files.get(`${base}/memory/MEMORY.md`), '# Notes', 'a memory file is saved with its text');
 assert.ok(manifest.not_available.some((x) => x.item === 'claude-code-webhook-triggers.json' && /404/.test(x.error)), 'a part claude.ai declined is recorded with its reason');
 assert.ok(seen.some((u) => u.includes('/plugins/list-plugins?enabled_only=true')), 'only the plugins that are turned on are asked for');
 assert.ok(seen.some((u) => u.startsWith('/api/frame/artifacts?rel=all&empty=exclude')), 'the library is asked for the way claude.ai asks');

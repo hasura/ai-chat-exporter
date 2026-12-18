@@ -472,7 +472,7 @@ export class Exporter {
     const items = [
       ['project-details.json', [`${B}?include_ended_chat=true`, B]],
       ['project-config.json', [`${B}/config`]],
-      ['project-memory.json', [`${B}/memory`, `${B}/memory/files`, `/v1/code/memory/channel/${id}`, ...memoryUrls(g.channel)]],
+      ['artifacts.json', [`${B}/artifacts?limit=50`]],
       ['attachments.json', [`${B}/attachments?limit=200`]],
       ['pull-requests.json', [`${B}/pull_requests?limit=50`]],
       ['moved-chats.json', [`/v1/code/project-conversions?channel_id=${id}&limit=100`]],
@@ -495,6 +495,7 @@ export class Exporter {
         } catch (e) { if (skip(file, e, i === urls.length - 1)) break; }
       }
     }
+    await this.exportChannelMemory(org, g, headers);
     // Who is in the project and the agent that answers in it, when the project's record names them.
     const ch = detail?.channel || g.channel.detail?.channel || {};
     const raw = g.channel.raw || {};
@@ -553,6 +554,44 @@ export class Exporter {
     this.counts.projectsWithThreads++;
   }
 
+  // A project's memory files, as its Memory settings page lists and opens them: the list, then each
+  // file. Saved as memory/<path> with the file's text, plus memory.json with every record.
+  async exportChannelMemory(org, g, headers) {
+    const base = `/v1/code/memory/channel/${encodeURIComponent(g.channel.id)}/memories`;
+    const list = [];
+    try {
+      let cursor = null;
+      for (let page = 0; page < 50; page++) {
+        const body = await this.client.json(`${base}?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
+        const rows = listIn(body, ['data', 'memories', 'items']);
+        list.push(...rows);
+        cursor = body?.next_cursor || body?.next_page || null;
+        if (!cursor || !rows.length) break;
+      }
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project memory', e);
+      else this.skipped.push({ organization: org.name, item: `Project memory: ${g.name}`, error: errText(e) });
+      return;
+    }
+    const records = [];
+    for (const m of list) {
+      const mid = m?.id || m?.memory_id;
+      let rec = m;
+      if (mid) {
+        try { const r = await this.client.json(`${base}/${encodeURIComponent(mid)}`, { headers }); rec = r?.memory || r || m; } catch (e) {
+          if (isAbort(e)) throw e;
+          if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, `memory ${mid}`, e);
+        }
+      }
+      records.push(rec);
+      const text = rec?.content ?? rec?.text ?? rec?.body;
+      const path = String(rec?.path || m?.path || `${mid || 'memory'}.md`).replace(/^\/+/, '');
+      if (typeof text === 'string') { await this.zip.add(`${g.dir}/memory/${sanitizePath(path)}`, text, { date: toDate(rec?.updated_at) }); this.counts.memoryFiles++; }
+    }
+    await this.zip.add(`${g.dir}/memory/memory.json`, json(records));
+  }
+
   async exportShares(org, B, root) {
     this.emit('Shared links');
     let shares;
@@ -594,8 +633,9 @@ export class Exporter {
       ['claude-code-environments.json', [`/v1/environment_providers/private/organizations/${encodeURIComponent(org.uuid)}/environments?limit=1000`], headers],
       ['plugins.json', [`${B}/plugins/list-plugins?enabled_only=true&limit=1000`]],
       ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
-      // A guess: claude.ai's pages show no request for the sign-in history that its own export holds.
-      ['login-history.json', ['/api/account/login_history', '/api/account/login_history?limit=100']],
+      // Where you are signed in, as Settings > Account lists it.
+      ['signed-in-sessions.json', ['/api/auth/sessions/list-active?page=1&per_page=100&application_slug=claude-ai']],
+      ['trusted-devices.json', ['/api/auth/trusted_devices']],
     ];
     for (const [file, urls, h] of extras) {
       for (const [i, url] of urls.entries()) {
@@ -700,21 +740,7 @@ export class Exporter {
 }
 
 // Headers claude.ai's web pages send with their own requests.
-const WEB_HEADERS = { 'anthropic-client-platform': 'web_claude_ai' };
-
-// More places a project's memory may be served from, built from the agent and memory store its
-// record names. claude.ai's pages show none of these, so each is a guess; a refusal is only noted.
-function memoryUrls(channel) {
-  const c = channel?.detail?.channel || channel?.raw || {};
-  const agent = c.agent_id || channel?.raw?.agent_id;
-  const store = channel?.agentRecord?.memory_store_id;
-  return [
-    agent && `/v1/code/memory/agent/${encodeURIComponent(agent)}`,
-    agent && `/v1/code/agents/${encodeURIComponent(agent)}/memory`,
-    store && `/v1/code/memory_stores/${encodeURIComponent(store)}/memories`,
-    store && `/v1/memory_stores/${encodeURIComponent(store)}/memories?beta=true`,
-  ].filter(Boolean);
-}
+const WEB_HEADERS = { 'anthropic-client-platform': 'web_claude_ai', 'x-frame-platform': 'web', 'x-frame-surface': 'chat', 'x-frame-cp': 'go' };
 
 // The first array in a list answer, under any of the usual keys.
 function listIn(body, keys) {
@@ -752,7 +778,8 @@ Start with index.md: it links to every exported chat.
       claude-code-sessions/       session.json, events.jsonl and transcript.md for each session,
                                   including scheduled task runs and Cowork sessions
       projects-with-threads/<project> [id]/
-        project.json, project-details.json, project-config.json, project-memory.json
+        project.json, project-details.json, project-config.json, artifacts.json
+        memory/                   the project's memory files, and memory.json with every record
         memberships.json, agent.json  who is in the project, and the agent that answers there
         project-files.json        the names and sizes of the project's files
         moved-chats.json          chats that were moved into the project

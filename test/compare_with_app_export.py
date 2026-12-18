@@ -75,7 +75,7 @@ def rows(app, ext):
     by_name = {v: k for k, v in names.items()}
     def has_memory(m):
         cid = by_name.get(m['channel'])
-        text = '\n'.join(t for n, t in ext.folder('projects-with-threads', cid).items() if '/project-memory' in n) if cid else ''
+        text = '\n'.join(t for n, t in ext.folder('projects-with-threads', cid).items() if '/project-memory' in n or '/memory/' in n) if cid else ''
         return m['path'] in text and m['content'].strip().splitlines()[0] in text
     out.append(('Project memory files', [f"{m['channel']}{m['path']}" for m in memory],
                 [f"{m['channel']}{m['path']}" for m in memory if has_memory(m)]))
