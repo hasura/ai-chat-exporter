@@ -28,7 +28,7 @@ export async function scanAccount(client, onProgress = () => {}) {
     result.orgs.push({
       uuid: o.uuid, name: o.name || 'Organization', dir, capabilities: o.capabilities || [],
       chats: [], projects: [], artifactCount: 0, artifactChats: new Set(), memory: { chars: 0, entries: [] },
-      skills: [], sessions: [], channels: [], shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
+      skills: [], sessions: [], channels: [], namedChannels: new Set(), shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
     });
   }
   await Promise.all(result.orgs.map((org) => scanOrg(client, result.account, org, onProgress)));
@@ -181,6 +181,8 @@ async function scanOrg(client, account, org, onProgress) {
       for (let page = 0; body && page < 100; page++) {
         const list = Array.isArray(body) ? body : body?.data || body?.channels || body?.projects || [];
         for (const c of list) { const id = c?.id || c?.channel_id; if (id && !byId.has(id)) byId.set(id, c); }
+        // Any other project the answer names (outside the list itself) is looked up later.
+        for (const id of JSON.stringify(body).match(CHANNEL_IDS) || []) org.namedChannels.add(id);
         const cursor = body?.next_cursor || (body?.has_more && list.length ? list.at(-1)?.id : null);
         if (!cursor || !list.length) break;
         try { body = await client.json(`${base}${base.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(cursor)}`, { headers }); } catch (e) {
@@ -234,7 +236,7 @@ const CHANNEL_IDS = /\bchan_[A-Za-z0-9]{16,}\b/g;
 async function findMoreChannels(client, org) {
   const headers = codeHeaders(org.uuid);
   const known = new Set(org.channels.map((c) => c.id));
-  const found = new Set();
+  const found = new Set([...(org.namedChannels || [])].filter((id) => !known.has(id)));
   for (const s of org.sessions) for (const id of JSON.stringify(s.raw || {}).match(CHANNEL_IDS) || []) if (!known.has(id)) found.add(id);
   await pool([...found], 3, async (id) => {
     let body = null;

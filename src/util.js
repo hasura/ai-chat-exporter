@@ -71,6 +71,7 @@ export const json = (v) => JSON.stringify(v, null, 2);
 
 export function errText(e) {
   if (!e) return 'unknown error';
-  if (e.status) return `HTTP ${e.status}`;
+  // The server's own short reason helps tell "not found" from "this request is not allowed".
+  if (e.status) return `HTTP ${e.status}${e.detail ? `: ${String(e.detail).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`;
   return String(e.message || e).slice(0, 300);
 }

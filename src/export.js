@@ -1,5 +1,5 @@
 // Phase 3: download what was ticked and write it into the zip.
-import { CHAT_QUERY, orgBase, codeHeaders, ApiError, OutsideSiteError } from './api.js';
+import { CHAT_QUERY, orgBase, codeHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
 import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
@@ -492,10 +492,23 @@ export class Exporter {
     }
     // Who is in the project and the agent that answers in it, when the project's record names them.
     const ch = detail?.channel || g.channel.detail?.channel || {};
-    const members = ch.members || g.channel.raw?.members || g.channel.raw?.memberships;
-    if (Array.isArray(members) && members.length) await save('memberships.json', members);
-    const agent = ch.agent || g.channel.raw?.agent;
-    if (agent && typeof agent === 'object') await save('agent.json', agent);
+    const raw = g.channel.raw || {};
+    // The project's record can hold an empty member list while the project list holds the full one.
+    const members = [ch.members, raw.members, raw.memberships].find((x) => Array.isArray(x) && x.length);
+    if (members) await save('memberships.json', { members, membership: ch.membership || raw.membership || null, guests: ch.guests || raw.guests || [], groups: ch.groups || raw.groups || [] });
+    const agentId = ch.agent_id || raw.agent_id || ch.agent?.agent_id || raw.agent?.agent_id;
+    let agent = [ch.agent, raw.agent].find((x) => x && typeof x === 'object') || null;
+    if (agentId && !agent) {
+      for (const url of [`/v1/code/agents/${encodeURIComponent(agentId)}`]) {
+        try { agent = await this.client.json(url, { headers }); break; } catch (e) { if (isAbort(e)) throw e; }
+      }
+    }
+    if (agent || agentId) await save('agent.json', agent || { agent_id: agentId, note: 'claude.ai did not return the agent itself; this is the id the project names' });
+    // The project's files, listed the way claude.ai's project page lists them (names and sizes only).
+    try { await save('project-files.json', await this.client.json(`${B}/files:list`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}' })); } catch (e) {
+      if (isAbort(e)) throw e;
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project-files.json', e);
+    }
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
     const pages = [];
     try {
@@ -554,9 +567,9 @@ export class Exporter {
     // Accounts without a feature answer with an error, which is skipped.
     const headers = codeHeaders(org.uuid);
     const extras = [
-      ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], headers],
-      ['routines.json', ['/v1/code/triggers?limit=100&tags=cowork-scheduled', '/v1/code/triggers?limit=100&tags=cowork-scheduled&omit_system_prompts=true'], headers],
-      ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], headers],
+      ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], triggerHeaders(org.uuid)],
+      ['routines.json', ['/v1/code/triggers?limit=100&tags=cowork-scheduled', '/v1/code/triggers?limit=100&tags=cowork-scheduled&omit_system_prompts=true'], triggerHeaders(org.uuid)],
+      ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], triggerHeaders(org.uuid)],
       ['claude-code-environments.json', [`/v1/environment_providers/private/organizations/${encodeURIComponent(org.uuid)}/environments?limit=1000`], headers],
       ['plugins.json', [`${B}/plugins/list-plugins?enabled_only=true&limit=1000`]],
       ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
@@ -588,8 +601,8 @@ export class Exporter {
       const seen = new Set();
       let cursor = null;
       for (let page = 0; page < 200; page++) {
-        const body = await this.client.json(`/api/frame/artifacts?rel=all&empty=exclude&limit=48&${q}&with_folder=true&through_folders=true&kind=page,document${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-        const list = Array.isArray(body) ? body : body?.artifacts || body?.data || body?.items || [];
+        const body = await this.client.json(`/api/frame/artifacts?rel=all&empty=exclude&limit=48&${q}&with_folder=true&through_folders=true&sort=last_viewed${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        const list = listIn(body, ['artifacts', 'data', 'items', 'results']);
         let fresh = 0;
         for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); fresh++; } }
         cursor = body?.next_cursor || body?.cursor || null;
@@ -607,7 +620,7 @@ export class Exporter {
       let cursor = null;
       for (let page = 0; page < 200; page++) {
         const body = await this.client.json(`/api/frame/frames?limit=48&${q}&view=compact${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-        const list = Array.isArray(body) ? body : body?.frames || body?.data || body?.items || [];
+        const list = listIn(body, ['frames', 'data', 'items', 'results', 'artifacts']);
         frames.push(...list);
         for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); } }
         cursor = body?.next_cursor || null;
@@ -630,6 +643,13 @@ export class Exporter {
       } catch (e) { if (isAbort(e)) throw e; if (!skippable(e)) this.fail(org, 'Artifacts and Docs', name, e); }
     }, () => this.client.signal?.aborted);
   }
+}
+
+// The first array in a list answer, under any of the usual keys.
+function listIn(body, keys) {
+  if (Array.isArray(body)) return body;
+  for (const k of keys) if (Array.isArray(body?.[k])) return body[k];
+  return [];
 }
 
 const README = `# Claude export
@@ -663,6 +683,7 @@ Start with index.md: it links to every exported chat.
       projects-with-threads/<project> [id]/
         project.json, project-details.json, project-config.json, project-memory.json
         memberships.json, agent.json  who is in the project, and the agent that answers there
+        project-files.json        the names and sizes of the project's files
         moved-chats.json          chats that were moved into the project
         project-chat.md           the project chat as you saw it, from its timeline
         timeline.json             the project chat's messages and thread starts, as claude.ai returns them

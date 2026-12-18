@@ -1,6 +1,6 @@
 // Read-only client for claude.ai's own web API. It runs on claude.ai, so requests carry the
-// signed-in session. Nothing here creates, edits or deletes anything: the two POST endpoints used
-// by the exporter (memory list and memory read) only return data.
+// signed-in session. Nothing here creates, edits or deletes anything: the POST endpoints used by
+// the exporter (memory list, memory read, and a project's file list) only return data.
 import { sleep } from './util.js';
 
 export class ApiError extends Error {
@@ -9,6 +9,7 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.url = url;
+    this.detail = detail;
   }
 }
 
@@ -114,6 +115,9 @@ export const codeHeaders = (org) => ({
   'anthropic-client-feature': 'ccr',
   'x-organization-uuid': org,
 });
+
+// Routines and scheduled tasks (/v1/code/triggers) answer only with their own beta flag as well.
+export const triggerHeaders = (org) => ({ ...codeHeaders(org), 'anthropic-beta': 'ccr-byoc-2025-07-29,ccr-triggers-2026-01-30' });
 
 export const orgBase = (org) => `/api/organizations/${org}`;
 
