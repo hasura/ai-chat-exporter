@@ -113,6 +113,14 @@ with that in mind.
     node build.mjs        # writes the loadable extension to dist/
     npm test              # builds, then runs every test (the panel test needs Chrome; set CHROME to its path)
 
+To check a real export against claude.ai's own export (Settings, Export data), put the app's
+`*-000.zip` files in one folder and run
+
+    python3 -I test/compare_with_app_export.py <folder with the app's zips> <extension zip>
+
+It prints the comparison table, lists each item the extension's zip is missing, and exits with 1
+if any row is short.
+
 `src/` holds the code: `scan.js` (what the account holds), `selection.js` (what is ticked),
 `export.js` (downloads into the zip), `zip.js` (streaming zip writer with ZIP64), `render.js`
 (Markdown transcripts), `api.js` (read-only client with retry), `panel.js` and `panel.css` (the
