@@ -74,6 +74,12 @@ For each workspace (personal and team) on the account:
   a list of their runs, and cloud environments
 - Library: your Artifacts and Claude Docs, the folders, and each item's record
 
+Some data in claude.ai's own export (your home chat with Claude, project memory, the library,
+sign-in history) comes from addresses this extension does not know yet. Under "Help find missing
+data" in the panel, "Save request log" saves the addresses, statuses and headers of the requests
+claude.ai's own pages made in that tab, with sign-in details left out and no chat content, so they
+can be added.
+
 The zip opens with `index.md`, which links to every exported chat, and `manifest.json`, which
 records what was selected, the counts, and anything that could not be downloaded.
 

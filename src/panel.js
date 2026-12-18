@@ -1,4 +1,5 @@
 // The panel: scan the account, let the user tick what to download, then export it.
+import { readRequestLog } from './recorder.js';
 import { Client } from './api.js';
 import { scanAccount, sizeChats } from './scan.js';
 import { defaultSelection, summarize, summaryText } from './selection.js';
@@ -458,7 +459,7 @@ export function createPanel({ version = 'dev' } = {}) {
       h('button', { class: 'link', text: 'Everything', onclick: () => applyPreset('all') }),
       h('button', { class: 'link', text: 'Nothing', onclick: () => applyPreset('none') }));
     const busiest = scan.orgs.reduce((a, b) => (b.chats.length + b.projects.length > a.chats.length + a.projects.length ? b : a), scan.orgs[0]);
-    setView([presets, scan.orgs.map((org) => orgSection(org, scan.orgs.length === 1 || org === busiest))],
+    setView([presets, scan.orgs.map((org) => orgSection(org, scan.orgs.length === 1 || org === busiest)), helpFix()],
       [sum, note, h('div', { class: 'acts' }, go)], true);
     updaters.add(() => {
       const t = summarize(scan, sel);
@@ -470,6 +471,23 @@ export function createPanel({ version = 'dev' } = {}) {
       go.disabled = !t.anything;
     });
     refresh();
+  }
+
+  // Some data claude.ai's own export has is served from addresses this extension does not know yet.
+  // The request log lists the addresses claude.ai's pages ask, so they can be added.
+  function helpFix() {
+    const status = h('div', { class: 'hint' });
+    const saveLog = h('button', { class: 'btn', text: 'Save request log', onclick: async () => {
+      saveLog.disabled = true;
+      const log = await readRequestLog();
+      saveAs(new Blob([JSON.stringify(log, null, 2)], { type: 'application/json' }), `claude-request-log-${new Date().toISOString().slice(0, 10)}.json`);
+      status.textContent = `Saved ${log.requests.length + log.earlier.length} requests. Nothing from your chats is in it: only addresses, statuses and headers, with sign-in details left out.`;
+      saveLog.disabled = false;
+    } });
+    return h('details', { class: 'helpfix' },
+      h('summary', { text: 'Help find missing data' }),
+      h('div', { class: 'hint', text: 'Some parts (your home chat with Claude, project memory, the library, sign-in history) come from addresses this extension does not know yet. Keep this panel open, then use claude.ai\u2019s own menus (not the address bar) to open each of those pages. Come back and save the log: it lists the addresses claude.ai asked.' }),
+      h('div', { class: 'acts' }, saveLog), status);
   }
 
   // ---- export -----------------------------------------------------------------------------
