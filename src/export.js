@@ -461,21 +461,41 @@ export class Exporter {
     const id = encodeURIComponent(g.channel.id);
     await this.zip.add(`${g.dir}/project.json`, json(g.channel.raw), { date: toDate(g.channel.updated_at) });
     const B = `/v1/code/channels/${id}`;
+    // Each item lists the requests to try in turn; the first that answers is saved. The project memory
+    // requests are a best guess (claude.ai's pages do not show one): when none answers it is listed under
+    // not_available in manifest.json.
     const items = [
-      ['project-details.json', B],
-      ['project-config.json', `${B}/config`],
-      ['project-memory.json', `/v1/code/memory/channel/${id}`],
-      ['attachments.json', `${B}/attachments?limit=200`],
-      ['pull-requests.json', `${B}/pull_requests?limit=50`],
+      ['project-details.json', [`${B}?include_ended_chat=true`, B]],
+      ['project-config.json', [`${B}/config`]],
+      ['project-memory.json', [`${B}/memory`, `${B}/memory/files`, `/v1/code/memory/channel/${id}`]],
+      ['attachments.json', [`${B}/attachments?limit=200`]],
+      ['pull-requests.json', [`${B}/pull_requests?limit=50`]],
+      ['moved-chats.json', [`/v1/code/project-conversions?channel_id=${id}&limit=100`]],
     ];
     const save = async (file, data) => this.zip.add(`${g.dir}/${file}`, json(data));
-    const skip = (file, e) => {
+    const skip = (file, e, last) => {
       if (isAbort(e)) throw e;
-      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, file, e);
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, `Project: ${g.name}`, file, e); return true; }
+      if (last && file === 'project-memory.json') this.skipped.push({ organization: org.name, item: `Project memory: ${g.name}`, error: errText(e) });
+      return false;
     };
-    for (const [file, url] of items) {
-      try { await save(file, await this.client.json(url, { headers })); } catch (e) { skip(file, e); }
+    let detail = null;
+    for (const [file, urls] of items) {
+      for (const [i, url] of urls.entries()) {
+        try {
+          const body = await this.client.json(url, { headers });
+          if (file === 'project-details.json') detail = body;
+          await save(file, body);
+          break;
+        } catch (e) { if (skip(file, e, i === urls.length - 1)) break; }
+      }
     }
+    // Who is in the project and the agent that answers in it, when the project's record names them.
+    const ch = detail?.channel || g.channel.detail?.channel || {};
+    const members = ch.members || g.channel.raw?.members || g.channel.raw?.memberships;
+    if (Array.isArray(members) && members.length) await save('memberships.json', members);
+    const agent = ch.agent || g.channel.raw?.agent;
+    if (agent && typeof agent === 'object') await save('agent.json', agent);
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
     const pages = [];
     try {
@@ -535,20 +555,27 @@ export class Exporter {
     const headers = codeHeaders(org.uuid);
     const extras = [
       ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], headers],
+      ['routines.json', ['/v1/code/triggers?limit=100&tags=cowork-scheduled', '/v1/code/triggers?limit=100&tags=cowork-scheduled&omit_system_prompts=true'], headers],
       ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], headers],
       ['claude-code-environments.json', [`/v1/environment_providers/private/organizations/${encodeURIComponent(org.uuid)}/environments?limit=1000`], headers],
       ['plugins.json', [`${B}/plugins/list-plugins?enabled_only=true&limit=1000`]],
       ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
     ];
     for (const [file, urls, h] of extras) {
-      for (const url of urls) {
+      for (const [i, url] of urls.entries()) {
         try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, h ? { headers: h } : undefined))); break; } catch (e) {
           if (isAbort(e)) throw e;
           if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Settings', file, e); break; }
-          this.skipped.push({ organization: org.name, item: file, error: errText(e) });
+          if (i === urls.length - 1) this.skipped.push({ organization: org.name, item: file, error: errText(e) });
         }
       }
     }
+    // Each run of a routine or scheduled task is a session; list them in one place, with where they are.
+    const runs = (org.sessions || []).filter((x) => x.kind === 'scheduled').map((x) => ({
+      session_id: x.sessionId, title: x.title, status: x.status, created_at: x.created_at, updated_at: x.updated_at,
+      trigger_id: x.raw?.trigger_id || x.raw?.trigger?.id || null,
+    }));
+    if (runs.length) await this.zip.add(`${root}/settings/routine-runs.json`, json(runs));
     await this.exportLibrary(org, root);
   }
 
@@ -570,10 +597,24 @@ export class Exporter {
       }
     } catch (e) {
       if (isAbort(e)) throw e;
-      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Artifacts and Docs', 'library list', e);
-      else this.skipped.push({ organization: org.name, item: 'Artifacts and Docs library', error: errText(e) });
-      return;
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Artifacts and Docs', 'library list', e); return; }
+      this.skipped.push({ organization: org.name, item: 'Artifacts and Docs library', error: errText(e) });
     }
+    // claude.ai's library page also lists everything you made with this compact list.
+    const frames = [];
+    try {
+      const seen = new Set(items.map((a) => a?.uuid || a?.id || a?.slug));
+      let cursor = null;
+      for (let page = 0; page < 200; page++) {
+        const body = await this.client.json(`/api/frame/frames?limit=48&${q}&view=compact${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        const list = Array.isArray(body) ? body : body?.frames || body?.data || body?.items || [];
+        frames.push(...list);
+        for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); } }
+        cursor = body?.next_cursor || null;
+        if (!cursor || !list.length) break;
+      }
+    } catch (e) { if (isAbort(e)) throw e; if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Artifacts and Docs', 'library frames', e); }
+    if (frames.length) await this.zip.add(`${root}/library/frames.json`, json(frames));
     if (!items.length) return;
     await this.zip.add(`${root}/library/artifacts.json`, json(items));
     for (const [file, url] of [['folders.json', `/api/frame/folders?${q}&counts=1`], ['shared-folders.json', `/api/frame/folders?${q}&rel=shared&limit=100`]]) {
@@ -621,6 +662,8 @@ Start with index.md: it links to every exported chat.
                                   including scheduled task runs and Cowork sessions
       projects-with-threads/<project> [id]/
         project.json, project-details.json, project-config.json, project-memory.json
+        memberships.json, agent.json  who is in the project, and the agent that answers there
+        moved-chats.json          chats that were moved into the project
         project-chat.md           the project chat as you saw it, from its timeline
         timeline.json             the project chat's messages and thread starts, as claude.ai returns them
         attachments.json, pull-requests.json
@@ -629,9 +672,10 @@ Start with index.md: it links to every exported chat.
           thread.md               your messages and Claude's replies, as you saw them
           transcript.md           the full working log; events.jsonl holds every raw event
       shared-links/               the links you shared and a snapshot of each shared chat
-      settings/                   styles, connectors, plugins, preferences, Claude Code scheduled tasks
-                                  and cloud environments (these can hold environment variables)
-      library/                    your Artifacts and Claude Docs: the list, folders and each one's record
+      settings/                   styles, connectors, plugins, preferences, Claude Code scheduled tasks,
+                                  routines and their runs, and cloud environments (these can hold
+                                  environment variables)
+      library/                    your Artifacts and Claude Docs: the lists, folders and each one's record
 
 File names are cleaned so they work on any operating system; when two names collide a number is added.
 If something could not be downloaded it is listed under "failed" in manifest.json.

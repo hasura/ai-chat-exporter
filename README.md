@@ -64,12 +64,15 @@ For each workspace (personal and team) on the account:
   This includes runs started by scheduled tasks and Cowork sessions, which claude.ai's own session
   list leaves out
 - Projects with threads: the project's own chat and each thread, with `thread.md` (your messages
-  and Claude's replies as you saw them), the full work log, and the project's details and memory
+  and Claude's replies as you saw them), the full work log, the project's details, members, agent,
+  and the chats moved into it. Your home chat with Claude is included too. Project memory is saved
+  when claude.ai answers for it; otherwise `manifest.json` lists it under `not_available`
 - Memory, including the individual memory files
 - Skills: the list, and the `.skill` file of each skill you added (built-in ones on request)
 - Shared links, with a snapshot of each shared chat
-- Settings: profile, styles, connectors, preferences, Claude Code scheduled tasks and cloud
-  environments
+- Settings: profile, styles, connectors, preferences, Claude Code scheduled tasks, routines and
+  a list of their runs, and cloud environments
+- Library: your Artifacts and Claude Docs, the folders, and each item's record
 
 The zip opens with `index.md`, which links to every exported chat, and `manifest.json`, which
 records what was selected, the counts, and anything that could not be downloaded.

@@ -48,7 +48,18 @@ async function scanOrg(client, account, org, onProgress) {
 
   await Promise.all([
     part('chats', async () => {
-      const chats = await pageAll(client, (limit, offset) => `${B}/chat_conversations_v2?limit=${limit}&offset=${offset}`, (b) => (Array.isArray(b) ? b : b?.data));
+      const rows = (b) => (Array.isArray(b) ? b : b?.data);
+      const chats = await pageAll(client, (limit, offset) => `${B}/chat_conversations_v2?limit=${limit}&offset=${offset}`, rows);
+      // The plain list can leave out chats that were moved (into a project, or out of one) and archived
+      // chats. Ask the way claude.ai's own pages ask too, and keep every chat once.
+      const seen = new Set(chats.map((c) => c.uuid));
+      for (const extra of ['&umber_sparrow_rows=true', '&archived=true']) {
+        try {
+          for (const c of await pageAll(client, (limit, offset) => `${B}/chat_conversations_v2?limit=${limit}&offset=${offset}${extra}`, rows)) {
+            if (c?.uuid && !seen.has(c.uuid)) { seen.add(c.uuid); chats.push(c); }
+          }
+        } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
+      }
       org.chats = chats.map((c) => ({
         uuid: c.uuid, name: c.name || '', created_at: c.created_at, updated_at: c.updated_at, model: c.model,
         is_starred: !!c.is_starred, platform: c.platform, project_uuid: c.project_uuid || c.project?.uuid || null,
@@ -56,11 +67,28 @@ async function scanOrg(client, account, org, onProgress) {
       })).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
     }),
     part('projects', async () => {
-      const projects = await pageAll(client, (limit, offset) => `${B}/projects?include_harmony_projects=true&limit=${limit}&offset=${offset}`, (b) => (Array.isArray(b) ? b : b?.data));
+      const rows = (b) => (Array.isArray(b) ? b : b?.data || b?.projects);
+      let projects = [];
+      let refused = null;
+      try { projects = await pageAll(client, (limit, offset) => `${B}/projects?include_harmony_projects=true&limit=${limit}&offset=${offset}`, rows); } catch (e) {
+        if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+        refused = e;
+      }
+      // claude.ai's project page lists your projects with projects_v2, which also holds starter and
+      // archived projects that the older list can leave out.
+      const seen = new Set(projects.map((p) => p.uuid));
+      for (const extra of ['&is_archived=false&include_has_archived=true', '&is_archived=true']) {
+        try {
+          for (const p of await pageAll(client, (limit, offset) => `${B}/projects_v2?limit=${limit}&offset=${offset}&filter=is_creator&order_by=latest_activity${extra}`, rows)) {
+            if (p?.uuid && !seen.has(p.uuid)) { seen.add(p.uuid); projects.push(p); }
+          }
+        } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
+      }
+      if (refused && !projects.length) throw refused;
       org.projects = projects.map((p) => ({
         uuid: p.uuid, name: p.name || 'Untitled project', description: p.description || '', is_private: !!p.is_private,
         mine: !p.creator?.uuid || p.creator.uuid === account.uuid, creatorName: p.creator?.full_name || '',
-        archived: !!p.archived_at, created_at: p.created_at, updated_at: p.updated_at, docs_count: null, files_count: null,
+        archived: !!(p.archived_at || p.is_archived), starter: !!p.is_starter_project, created_at: p.created_at, updated_at: p.updated_at, docs_count: null, files_count: null,
       }));
       await pool(org.projects, 4, async (p) => {
         try {
@@ -107,6 +135,16 @@ async function scanOrg(client, account, org, onProgress) {
         }
       };
       for (const extra of ['', '&statuses=archived']) await listAll(extra);
+      // Sessions run for you by an agent (a project's home chat and its scheduled runs) have their own list.
+      try {
+        let cursor = null;
+        for (let page = 0; page < 50; page++) {
+          const body = await client.json(`/v1/code/sessions/agent_owned?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
+          for (const s of body?.data || []) if (s?.id && !byId.has(s.id)) byId.set(s.id, s);
+          cursor = body?.next_cursor;
+          if (!cursor || !(body?.data || []).length) break;
+        }
+      } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
       // The plain list leaves out sessions run by scheduled tasks and tagged sessions (Cowork, and the
       // threads of claude.ai projects). Ask for those too; a server that does not know a filter is ignored.
       // These are the filters claude.ai's own pages use (seen in its requests).
@@ -160,6 +198,7 @@ async function scanOrg(client, account, org, onProgress) {
     }),
   ]);
 
+  try { await findMoreChannels(client, org); } catch (e) { if (isAbort(e)) throw e; }
   if (org.channels.length) {
     try { await findChannelSessions(client, org); } catch (e) { if (isAbort(e)) throw e; org.warnings.push(`Could not read every project thread: ${errText(e)}`); }
   }
@@ -188,6 +227,30 @@ export function sessionKind(s) {
   return 'code';
 }
 
+const CHANNEL_IDS = /\bchan_[A-Za-z0-9]{16,}\b/g;
+
+// The project list leaves out some projects, such as your home chat with Claude. Sessions name the
+// project they were made for, so read any project they name that the list did not have.
+async function findMoreChannels(client, org) {
+  const headers = codeHeaders(org.uuid);
+  const known = new Set(org.channels.map((c) => c.id));
+  const found = new Set();
+  for (const s of org.sessions) for (const id of JSON.stringify(s.raw || {}).match(CHANNEL_IDS) || []) if (!known.has(id)) found.add(id);
+  await pool([...found], 3, async (id) => {
+    let body = null;
+    for (const url of [`/v1/code/channels/${encodeURIComponent(id)}?include_ended_chat=true`, `/v1/code/channels/${encodeURIComponent(id)}`]) {
+      try { body = await client.json(url, { headers }); break; } catch (e) {
+        if (isAbort(e)) throw e;
+        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+      }
+    }
+    const c = body?.channel || body;
+    if (!c || typeof c !== 'object') return;
+    const name = c.name || c.content?.name || c.title || 'Untitled project';
+    org.channels.push({ id, name, created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c, detail: body, unlisted: true });
+  });
+}
+
 const SESSION_IDS = /\b(?:session|cse)_[A-Za-z0-9]{16,}\b/g;
 const toSessionId = (id) => `session_${String(id).split('_').slice(1).join('_')}`;
 
@@ -199,7 +262,7 @@ async function findChannelSessions(client, org) {
   const extra = new Map();
   await pool(org.channels, 3, async (ch) => {
     const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; return null; } };
-    const detail = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
+    const detail = ch.detail || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}?include_ended_chat=true`) || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
     const timeline = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200`);
     ch.detail = detail;
     const rootIds = new Set((JSON.stringify(detail || ch.raw).match(SESSION_IDS) || []).map(toSessionId));
