@@ -199,27 +199,136 @@ export function widgetsOf(chat) {
 }
 
 // Best-effort readable log of a Claude Code web session from its event list.
+// Claude Code event logs come in more than one shape: the message can sit on the event itself, under
+// `data`, or under `<type>.internal_anthropic_catchall` (sessions started from claude.ai projects).
+export function eventParts(ev) {
+  const p = ev?.payload || ev || {};
+  const type = ev?.event_type || p.type || (p.user ? 'user' : p.assistant ? 'assistant' : undefined);
+  const inner = (type && p[type]?.internal_anthropic_catchall) || p.internal_anthropic_catchall || (type && p[type]) || p.data || p;
+  const message = inner?.message || p.message || p.data?.message;
+  return { type, message, content: message?.content ?? p.content, origin: inner?.inbound_origin || p.inbound_origin || '', inner };
+}
+
 export function sessionToMarkdown(session, events) {
   const out = [`# ${session.title || 'Claude Code session'}`, ''];
   for (const [k, v] of [['Created', when(session.created_at)], ['Updated', when(session.updated_at)], ['Status', session.session_status || session.status], ['Model', session.configured_model]]) if (v) out.push(`- **${k}:** ${v}`);
   out.push('');
   const textOf = (c) => typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => {
     if (x?.type === 'text') return x.text;
-    if (x?.type === 'thinking') return details('Thinking', x.thinking || '');
+    if (x?.type === 'thinking') return x.thinking ? details('Thinking', x.thinking) : '';
     if (x?.type === 'tool_use') return details(`Tool: ${x.name}`, code(cap(JSON.stringify(x.input ?? {}, null, 2), 4000), 'json'));
     if (x?.type === 'tool_result') return details('Result', code(cap(resultText(x), 4000)));
     return '';
   }).filter(Boolean).join('\n\n') : '';
   let shown = 0;
   for (const ev of events) {
-    const p = ev.payload || ev;
-    const type = ev.event_type || p.type;
+    const { type, content } = eventParts(ev);
     if (type !== 'user' && type !== 'assistant') continue;
-    const body = textOf(p.message?.content ?? p.data?.message?.content ?? p.content);
+    const body = textOf(content);
     if (!body) continue;
     out.push('---', '', `## ${type === 'user' ? 'You' : 'Claude'}${ev.created_at ? `  ·  ${when(ev.created_at)}` : ''}`, '', body, '');
     shown++;
   }
   if (!shown) out.push('_No readable messages were found in the event log. The raw events are in events.jsonl._');
+  return out.join('\n');
+}
+
+const unescapeXml = (s) => String(s).replace(/&(#\d+|#x[0-9a-f]+|lt|gt|quot|apos|amp);/gi, (m, e) => {
+  const k = e.toLowerCase();
+  if (k[0] === '#') return String.fromCodePoint(k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10));
+  return { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[k];
+});
+const attr = (tag, name) => { const m = tag.match(new RegExp(`\\s${name}="([^"]*)"`)); return m ? unescapeXml(m[1]) : ''; };
+
+// The person's own messages, as a claude.ai project delivers them to its Claude sessions: each one is a
+// <message from="human" ...> element inside the session's incoming events.
+export function humanMessagesIn(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/<message\b([^>]*)>([\s\S]*?)<\/message>/g)) {
+    const tag = m[1];
+    if (attr(tag, 'from') !== 'human') continue;
+    out.push({ id: attr(tag, 'id'), author: attr(tag, 'author') || 'You', sent_at: attr(tag, 'sent-at'), text: unescapeXml(m[2]).trim(), files: tag.includes('has-files="true"') });
+  }
+  return out;
+}
+
+// The project and thread ids named in a project session's events (chan_..., cmsg_...).
+export function projectIdsIn(events) {
+  for (const ev of events) {
+    const { content } = eventParts(ev);
+    const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((x) => x?.text || '').join('\n') : '';
+    const chan = text.match(/<project id="(chan_[A-Za-z0-9_-]+)"(?:[^>]*name="([^"]*)")?/);
+    if (chan) {
+      const thread = text.match(/<thread ts="(cmsg_[A-Za-z0-9_-]+)"/);
+      return { channel: chan[1], channelName: chan[2] ? unescapeXml(chan[2]) : '', thread: thread?.[1] || '' };
+    }
+  }
+  return null;
+}
+
+// A project thread or project chat as the person saw it: their messages, Claude's replies and the
+// choices Claude asked them to make. The full working log stays in transcript.md and events.jsonl.
+export function threadToMarkdown(session, events, { kind = 'Thread', project = '' } = {}) {
+  const out = [`# ${session.title || kind}`, ''];
+  for (const [k, v] of [['Project', project], ['Kind', kind], ['Started', when(session.created_at)], ['Updated', when(session.updated_at)]]) if (v) out.push(`- **${k}:** ${v}`);
+  out.push('');
+  const seen = new Set();
+  let shown = 0;
+  const push = (who, at, body) => { out.push('---', '', `## ${who}${at ? `  ·  ${when(at)}` : ''}`, '', body, ''); shown++; };
+  for (const ev of events) {
+    const { type, content, origin } = eventParts(ev);
+    if (type === 'user') {
+      // Only messages the person wrote; notes from other Claude sessions and system notes are left out.
+      if (origin && !/human/.test(origin)) continue;
+      const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((x) => (x?.type === 'text' ? x.text : '')).join('\n') : '';
+      for (const m of humanMessagesIn(text)) {
+        const key = m.id || `${m.author}|${m.text}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        push(m.author, m.sent_at || ev.created_at, `${m.text}${m.files ? '\n\n_(files were attached)_' : ''}`);
+      }
+    } else if (type === 'assistant' && Array.isArray(content)) {
+      for (const x of content) {
+        if (x?.type !== 'tool_use') continue;
+        const name = String(x.name || '');
+        const input = x.input || {};
+        if (/hearthbot__(post_message|edit_message)$/.test(name) && input.text) {
+          push(name.endsWith('edit_message') ? 'Claude (edited a message)' : 'Claude', ev.created_at, input.text);
+        } else if (/hearthbot__request_decision$/.test(name)) {
+          const opts = (input.options || []).map((o, i) => `${i + 1}. **${o.label}**${i === input.recommended ? ' (recommended)' : ''}: ${o.consequence || ''}`);
+          push('Claude asked', ev.created_at, [input.question, '', ...opts, input.reason ? `\n_${input.reason}_` : ''].join('\n'));
+        } else if (/hearthbot__update_progress_checklist$/.test(name) && input.text) {
+          push('Claude (checklist)', ev.created_at, code(input.text));
+        }
+      }
+    }
+  }
+  if (!shown) out.push('_No messages were found. The full log is in transcript.md and events.jsonl._');
+  return out.join('\n');
+}
+
+// A project chat as claude.ai's timeline returns it: the person's and Claude's top-level messages,
+// oldest first. Threads keep their own folders; here each thread start is noted.
+export function timelineToMarkdown(name, pages, { threadTitles = new Map() } = {}) {
+  const rows = [];
+  for (const page of [pages].flat()) for (const r of page?.data || []) rows.push(r);
+  const seen = new Set();
+  const list = rows.filter((r) => r?.id && !seen.has(r.id) && seen.add(r.id)).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const out = [`# ${name}: project chat`, ''];
+  for (const r of list) {
+    const body = String(r.body ?? '');
+    let event = null;
+    if (body.startsWith('{')) { try { event = JSON.parse(body); } catch { /* plain text */ } }
+    if (event?.kind) {
+      const title = threadTitles.get(event.thread_root_id) || event.title || '';
+      out.push(`_${when(r.created_at)}: ${event.kind.replace(/_/g, ' ')}${title ? `: ${title}` : ''}_`, '');
+      continue;
+    }
+    const who = r.author_session_id || r.author_agent_id ? 'Claude' : (r.author_name || r.author?.display_name || 'You');
+    const replies = Number(r.reply_count) || 0;
+    out.push('---', '', `## ${who}  ·  ${when(r.created_at)}`, '', body, '');
+    if (replies) out.push(`_${replies} ${replies === 1 ? 'reply' : 'replies'} in a thread_`, '');
+  }
+  if (!list.length) out.push('_The timeline was empty._');
   return out.join('\n');
 }

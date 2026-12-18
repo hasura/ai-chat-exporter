@@ -86,7 +86,7 @@ function makeChats(names, { fileShare, spanDays }) {
   return { chats, files };
 }
 
-function makeOrg({ name, capabilities, titleList, fileShare, spanDays, projects = [], sessions = [], memoryFiles = [], skills = [], shares = [] }) {
+function makeOrg({ name, capabilities, titleList, fileShare, spanDays, projects = [], sessions = [], threadProjects = [], memoryFiles = [], skills = [], shares = [] }) {
   const org = { uuid: uuid(), name, capabilities };
   const { chats, files } = makeChats(titleList, { fileShare, spanDays });
   const projectList = projects.map((p) => ({
@@ -108,9 +108,19 @@ function makeOrg({ name, capabilities, titleList, fileShare, spanDays, projects 
       })));
     }
   }
+  const channels = threadProjects.map(({ name }, n) => ({ id: `chan_${hex(20)}`, name, created_at: iso(40 + n), updated_at: iso(1 + n) }));
   return {
-    org, chats, files, projects: projectList, artifacts,
-    sessions: sessions.map((title, n) => ({ id: `cse_${hex(20)}`, title, created_at: iso(12 + n * 9), updated_at: iso(2 + n * 8), status: 'idle' })),
+    org, chats, files, projects: projectList, artifacts, channels,
+    sessions: [
+      ...sessions.map((title, n) => ({ id: `cse_${hex(20)}`, title, created_at: iso(12 + n * 9), updated_at: iso(2 + n * 8), status: 'idle' })),
+      ...threadProjects.flatMap(({ threads }, n) => {
+        const root = hex(20);
+        return [
+          { id: `cse_${root}`, title: 'Project chat', origin: 'claude-in-hearth', channel_id: channels[n].id, created_at: iso(40 + n), updated_at: iso(1 + n), status: 'idle' },
+          ...threads.map((title, k) => ({ id: `cse_${hex(20)}`, title, origin: 'claude-in-hearth', parent_session_id: `session_${root}`, created_at: iso(30 - k), updated_at: iso(2 + k), status: 'idle' })),
+        ];
+      }),
+    ],
     memoryFiles: memoryFiles.map((path) => ({ path, display_name: path, updated_at: iso(between(1, 60)) })),
     skills: skills.map(([display_name, creator_type]) => ({ id: `skill_${hex(10)}`, display_name, creator_type, enabled: true, updated_at: iso(30) })),
     shares: shares.map((snapshot_name) => ({ uuid: uuid(), snapshot_name, created_at: iso(20), updated_at: iso(20) })),
@@ -129,6 +139,7 @@ const WORKSPACES = [
       { name: 'Support playbook', docs: 9, files: 0, by: 'Dana Kim' },
     ],
     sessions: ['Fix flaky checkout test', 'Add CSV import', 'Upgrade build tooling'],
+    threadProjects: [{ name: 'Launch prep', threads: ['Draft the launch email', 'Fix Safari export button', 'Compare pricing pages'] }],
     memoryFiles: ['preferences.md', 'projects/website-redesign.md', 'projects/quarterly-report.md', 'writing-style.md', 'team.md', 'tools.md'],
     skills: [['Release notes writer', 'user'], ['Brand voice check', 'user'], ['Documents', 'anthropic'], ['Spreadsheets', 'anthropic'], ['Slides', 'anthropic'], ['PDF', 'anthropic'], ['Skill creator', 'anthropic']],
     shares: ['Feature comparison table', 'Launch checklist'],
@@ -222,6 +233,10 @@ function route(url, init, state) {
   if (path === '/v1/code/sessions') {
     const w = WORKSPACES.find((x) => x.org.uuid === init.headers?.['x-organization-uuid']);
     return J({ data: q.get('statuses') || !w ? [] : w.sessions, next_cursor: null });
+  }
+  if (path === '/v1/code/channels') {
+    const w = WORKSPACES.find((x) => x.org.uuid === init.headers?.['x-organization-uuid']);
+    return J({ data: w ? w.channels : [] });
   }
   if (/^\/v1\/sessions\//.test(path)) return J({ session_status: 'idle' });
   if (/^\/v1\/code\/sessions\/[^/]+\/events$/.test(path)) return J({ data: [], next_cursor: null });

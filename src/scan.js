@@ -1,6 +1,7 @@
 // Phase 1: find out what the account holds, without downloading any of it yet.
 import { orgBase, codeHeaders, pageAll, ApiError } from './api.js';
 import { pool, sanitize, shortId, errText } from './util.js';
+import { projectIdsIn } from './render.js';
 
 const isAbort = (e) => e?.name === 'AbortError';
 
@@ -27,7 +28,7 @@ export async function scanAccount(client, onProgress = () => {}) {
     result.orgs.push({
       uuid: o.uuid, name: o.name || 'Organization', dir, capabilities: o.capabilities || [],
       chats: [], projects: [], artifactCount: 0, artifactChats: new Set(), memory: { chars: 0, entries: [] },
-      skills: [], sessions: [], shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
+      skills: [], sessions: [], channels: [], shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
     });
   }
   await Promise.all(result.orgs.map((org) => scanOrg(client, result.account, org, onProgress)));
@@ -96,25 +97,74 @@ async function scanOrg(client, account, org, onProgress) {
     part('Claude Code sessions', async () => {
       const headers = codeHeaders(org.uuid);
       const byId = new Map();
-      for (const extra of ['', '&statuses=archived']) {
+      const listAll = async (extra) => {
         let cursor = null;
         for (let page = 0; page < 200; page++) {
           const body = await client.json(`/v1/code/sessions?limit=100${extra}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
-          for (const s of body.data || []) byId.set(s.id, s);
+          for (const s of body.data || []) if (!byId.has(s.id)) byId.set(s.id, s);
           cursor = body.next_cursor;
           if (!cursor || !(body.data || []).length) break;
+        }
+      };
+      for (const extra of ['', '&statuses=archived']) await listAll(extra);
+      // The plain list leaves out sessions run by scheduled tasks and tagged sessions (Cowork, and the
+      // threads of claude.ai projects). Ask for those too; a server that does not know a filter is ignored.
+      // These are the filters claude.ai's own pages use (seen in its requests).
+      for (const extra of ['&exclude_tags=-', '&only_trigger_sessions=true&exclude_tags=-', '&tags=cowork-remote&statuses=active&statuses=paused&statuses=failed', '&include_trigger_sessions=true']) {
+        for (const status of ['', '&statuses=archived']) {
+          try { await listAll(extra + status); } catch (e) {
+            if (isAbort(e)) throw e;
+            // Keep the sessions found so far; only a refused filter (4xx) goes unmentioned.
+            const w = `Could not read every Claude Code session: ${errText(e)}`;
+            if (!(e instanceof ApiError && e.status >= 400 && e.status < 500) && !org.warnings.some((x) => x.startsWith(w.slice(0, 43)))) org.warnings.push(w);
+          }
         }
       }
       org.sessions = [...byId.values()].map((s) => ({
         id: s.id, sessionId: `session_${String(s.id).split('_').slice(1).join('_')}`, title: s.title || 'Untitled session',
-        created_at: s.created_at, updated_at: s.updated_at || s.last_event_at, status: s.status, raw: s,
+        created_at: s.created_at, updated_at: s.updated_at || s.last_event_at, status: s.status, kind: sessionKind(s),
+        parent: s.parent_session_id || s.session_context?.parent_session_id || null, raw: s,
       })).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+    }),
+    part('projects with threads', async () => {
+      const headers = codeHeaders(org.uuid);
+      const byId = new Map();
+      // The list's query parameters are not documented. Try a plain request if paging is refused, and
+      // treat a refusal of both as "not available": the threads are still found from the sessions.
+      let base = null;
+      let body = null;
+      // claude.ai's own project list asks with these parameters; the shorter forms are fallbacks.
+      for (const url of ['/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200', '/v1/code/channels?limit=100', '/v1/code/channels']) {
+        try { body = await client.json(url, { headers }); base = url; break; } catch (e) {
+          if (isAbort(e)) throw e;
+          if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+        }
+      }
+      for (let page = 0; body && page < 100; page++) {
+        const list = Array.isArray(body) ? body : body?.data || body?.channels || body?.projects || [];
+        for (const c of list) { const id = c?.id || c?.channel_id; if (id && !byId.has(id)) byId.set(id, c); }
+        const cursor = body?.next_cursor || (body?.has_more && list.length ? list.at(-1)?.id : null);
+        if (!cursor || !list.length) break;
+        try { body = await client.json(`${base}${base.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(cursor)}`, { headers }); } catch (e) {
+          if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+          break;
+        }
+      }
+      org.channels = [...byId.values()].map((c) => ({
+        id: c.id || c.channel_id, name: c.name || c.title || c.display_name || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,
+      }));
     }),
     part('shared links', async () => {
       const s = await client.json(`${B}/shares`);
       org.shares = Array.isArray(s) ? s : [];
     }),
   ]);
+
+  if (org.channels.length) {
+    try { await findChannelSessions(client, org); } catch (e) { if (isAbort(e)) throw e; org.warnings.push(`Could not read every project thread: ${errText(e)}`); }
+  }
+  await findProjectIds(client, org);
+  groupThreads(org);
 
   const projectIds = new Set(org.projects.map((p) => p.uuid));
   for (const p of org.projects) p.chatCount = 0;
@@ -125,6 +175,98 @@ async function scanOrg(client, account, org, onProgress) {
   }
   // Your own projects first, then shared ones; each group by name.
   org.projects.sort((a, b) => (Number(b.mine || b.chatCount > 0) - Number(a.mine || a.chatCount > 0)) || a.name.localeCompare(b.name));
+}
+
+// What started a Claude Code session: a claude.ai project (its project chat and threads), a scheduled
+// task, Cowork, or a person in Claude Code.
+export function sessionKind(s) {
+  const origin = String(s.origin || s.config?.origin || s.session_context?.origin || '');
+  const tags = (s.tags || []).map(String);
+  if (s.trigger_id || s.trigger?.id || /trigger|schedul|routine/i.test(origin)) return 'scheduled';
+  if (/hearth/i.test(origin) || s.created_for_hearth_channel_id || s.hearth_binding) return 'project';
+  if (tags.some((t) => /^cowork/i.test(t)) || /cowork/i.test(origin)) return 'cowork';
+  return 'code';
+}
+
+const SESSION_IDS = /\b(?:session|cse)_[A-Za-z0-9]{16,}\b/g;
+const toSessionId = (id) => `session_${String(id).split('_').slice(1).join('_')}`;
+
+// A project's chat and threads run as Claude Code sessions, and the plain session list may leave them
+// out. The project's record and its timeline name them, so read those and fetch any session missing.
+async function findChannelSessions(client, org) {
+  const headers = codeHeaders(org.uuid);
+  const known = new Set(org.sessions.map((x) => x.sessionId));
+  const extra = new Map();
+  await pool(org.channels, 3, async (ch) => {
+    const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; return null; } };
+    const detail = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
+    const timeline = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200`);
+    ch.detail = detail;
+    const rootIds = new Set((JSON.stringify(detail || ch.raw).match(SESSION_IDS) || []).map(toSessionId));
+    const allIds = new Set([...rootIds, ...(JSON.stringify(timeline || {}).match(SESSION_IDS) || []).map(toSessionId)]);
+    ch.rootSessionIds = rootIds;
+    for (const sid of allIds) {
+      const s = org.sessions.find((x) => x.sessionId === sid);
+      if (s) { s.channel = ch.id; s.channelName = ch.name; s.kind = 'project'; continue; }
+      if (known.has(sid) || extra.has(sid)) continue;
+      extra.set(sid, { sid, ch });
+    }
+  });
+  await pool([...extra.values()], 3, async ({ sid, ch }) => {
+    try {
+      const got = await client.json(`/v1/code/sessions/${sid}`, { headers });
+      const r = got?.response_shape || got?.session || got || {};
+      const id = r.id && String(r.id).startsWith('cse_') ? r.id : `cse_${sid.slice('session_'.length)}`;
+      org.sessions.push({
+        id, sessionId: sid, title: r.title || 'Untitled session', created_at: r.created_at, updated_at: r.updated_at || r.last_event_at,
+        status: r.session_status || r.status, kind: 'project', parent: r.parent_session_id || null, channel: ch.id, channelName: ch.name, raw: r,
+      });
+    } catch (e) { if (isAbort(e)) throw e; }
+  });
+  org.sessions.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+}
+
+// A project session's first events name its project (chan_...). Read them for the sessions that start
+// a project chat, so their threads can be put under the right project with its name.
+async function findProjectIds(client, org) {
+  const roots = org.sessions.filter((s) => s.kind === 'project' && !s.parent && !s.channel && !/"chan_/.test(JSON.stringify(s.raw || {})));
+  if (!roots.length) return;
+  const headers = codeHeaders(org.uuid);
+  await pool(roots, 3, async (s) => {
+    try {
+      const body = await client.json(`/v1/code/sessions/${s.id}/events?limit=20&sort_order=asc`, { headers });
+      const ids = projectIdsIn(body.data || []);
+      if (ids) { s.channel = ids.channel; s.channelName = ids.channelName; }
+    } catch (e) { if (isAbort(e)) throw e; }
+  });
+}
+
+// Sorts project sessions into their projects. A thread names the session that started it (the
+// project's own chat session) as its parent; a project id in the listing is used when present.
+export function groupThreads(org) {
+  const sessions = org.sessions.filter((s) => s.kind === 'project');
+  const bySessionId = new Map(org.sessions.map((s) => [s.sessionId, s]));
+  const channelIn = (s) => s.channel || s.raw?.created_for_hearth_channel_id || (JSON.stringify(s.raw || {}).match(/"(chan_[A-Za-z0-9_-]+)"/) || [])[1] || null;
+  const groups = new Map();
+  for (const ch of org.channels || []) groups.set(ch.id, { id: ch.id, name: ch.name, channel: ch, root: null, threads: [] });
+  for (const s of sessions) {
+    let root = s;
+    for (let i = 0; i < 8 && root.parent && bySessionId.get(root.parent)?.kind === 'project'; i++) root = bySessionId.get(root.parent);
+    const key = channelIn(s) || channelIn(root) || root.parent || root.sessionId;
+    const listed = (org.channels || []).find((c) => c.id === key);
+    if (listed?.rootSessionIds?.size && !s.parent && !listed.rootSessionIds.has(s.sessionId)) s.parent = [...listed.rootSessionIds][0];
+    if (!groups.has(key)) groups.set(key, { id: key, name: root.channelName || '', channel: null, root: null, threads: [] });
+    const g = groups.get(key);
+    if (s === root && !s.parent && !g.root) g.root = s;
+    else g.threads.push(s);
+    s.group = key;
+  }
+  for (const g of groups.values()) {
+    if (!g.name) g.name = g.root?.title || 'Project';
+    g.sessions = [g.root, ...g.threads].filter(Boolean);
+  }
+  org.threadGroups = [...groups.values()].filter((g) => g.sessions.length || g.channel)
+    .sort((a, b) => String(b.sessions[0]?.updated_at || b.channel?.updated_at || '').localeCompare(String(a.sessions[0]?.updated_at || a.channel?.updated_at || '')));
 }
 
 // Phase 1b: list the files stored with each chat (uploads and files Claude made) to size the export.
