@@ -461,13 +461,18 @@ export class Exporter {
     const id = encodeURIComponent(g.channel.id);
     await this.zip.add(`${g.dir}/project.json`, json(g.channel.raw), { date: toDate(g.channel.updated_at) });
     const B = `/v1/code/channels/${id}`;
+    // The agent that answers in the project; its record names the project's memory store.
+    const rawAgentId = g.channel.raw?.agent_id || g.channel.detail?.channel?.agent_id;
+    if (rawAgentId && !g.channel.agentRecord) {
+      try { const a = await this.client.json(`/v1/code/agents/${encodeURIComponent(rawAgentId)}`, { headers }); g.channel.agentRecord = a?.agent || a; } catch (e) { if (isAbort(e)) throw e; }
+    }
     // Each item lists the requests to try in turn; the first that answers is saved. The project memory
     // requests are a best guess (claude.ai's pages do not show one): when none answers it is listed under
     // not_available in manifest.json.
     const items = [
       ['project-details.json', [`${B}?include_ended_chat=true`, B]],
       ['project-config.json', [`${B}/config`]],
-      ['project-memory.json', [`${B}/memory`, `${B}/memory/files`, `/v1/code/memory/channel/${id}`]],
+      ['project-memory.json', [`${B}/memory`, `${B}/memory/files`, `/v1/code/memory/channel/${id}`, ...memoryUrls(g.channel)]],
       ['attachments.json', [`${B}/attachments?limit=200`]],
       ['pull-requests.json', [`${B}/pull_requests?limit=50`]],
       ['moved-chats.json', [`/v1/code/project-conversions?channel_id=${id}&limit=100`]],
@@ -497,15 +502,32 @@ export class Exporter {
     const members = [ch.members, raw.members, raw.memberships].find((x) => Array.isArray(x) && x.length);
     if (members) await save('memberships.json', { members, membership: ch.membership || raw.membership || null, guests: ch.guests || raw.guests || [], groups: ch.groups || raw.groups || [] });
     const agentId = ch.agent_id || raw.agent_id || ch.agent?.agent_id || raw.agent?.agent_id;
-    let agent = [ch.agent, raw.agent].find((x) => x && typeof x === 'object') || null;
+    let agent = [ch.agent, raw.agent].find((x) => x && typeof x === 'object') || g.channel.agentRecord || null;
     if (agentId && !agent) {
-      for (const url of [`/v1/code/agents/${encodeURIComponent(agentId)}`]) {
-        try { agent = await this.client.json(url, { headers }); break; } catch (e) { if (isAbort(e)) throw e; }
-      }
+      try { agent = await this.client.json(`/v1/code/agents/${encodeURIComponent(agentId)}`, { headers }); } catch (e) { if (isAbort(e)) throw e; }
     }
     if (agent || agentId) await save('agent.json', agent || { agent_id: agentId, note: 'claude.ai did not return the agent itself; this is the id the project names' });
     // The project's files, listed the way claude.ai's project page lists them (names and sizes only).
-    try { await save('project-files.json', await this.client.json(`${B}/files:list`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}' })); } catch (e) {
+    // The list answers one folder at a time, so its folders are listed too (a few levels deep).
+    try {
+      const listFolder = (path) => this.client.json(`${B}/files:list`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(path ? { path } : {}) });
+      const entries = [];
+      const seenPaths = new Set();
+      const walk = async (path, depth) => {
+        const body = await listFolder(path);
+        for (const f of listIn(body, ['entries', 'files', 'data'])) {
+          const fp = f?.path;
+          if (!fp || seenPaths.has(fp)) continue;
+          seenPaths.add(fp);
+          entries.push(f);
+          if (f.is_directory && depth < 4) {
+            try { await walk(fp, depth + 1); } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
+          }
+        }
+      };
+      await walk('', 0);
+      await save('project-files.json', { entries });
+    } catch (e) {
       if (isAbort(e)) throw e;
       if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project-files.json', e);
     }
@@ -568,11 +590,12 @@ export class Exporter {
     const headers = codeHeaders(org.uuid);
     const extras = [
       ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], triggerHeaders(org.uuid)],
-      ['routines.json', ['/v1/code/triggers?limit=100&tags=cowork-scheduled', '/v1/code/triggers?limit=100&tags=cowork-scheduled&omit_system_prompts=true'], triggerHeaders(org.uuid)],
       ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], triggerHeaders(org.uuid)],
       ['claude-code-environments.json', [`/v1/environment_providers/private/organizations/${encodeURIComponent(org.uuid)}/environments?limit=1000`], headers],
       ['plugins.json', [`${B}/plugins/list-plugins?enabled_only=true&limit=1000`]],
       ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
+      // A guess: claude.ai's pages show no request for the sign-in history that its own export holds.
+      ['login-history.json', ['/api/account/login_history', '/api/account/login_history?limit=100']],
     ];
     for (const [file, urls, h] of extras) {
       for (const [i, url] of urls.entries()) {
@@ -583,6 +606,7 @@ export class Exporter {
         }
       }
     }
+    await this.exportRoutines(org, root);
     // Each run of a routine or scheduled task is a session; list them in one place, with where they are.
     const runs = (org.sessions || []).filter((x) => x.kind === 'scheduled').map((x) => ({
       session_id: x.sessionId, title: x.title, status: x.status, created_at: x.created_at, updated_at: x.updated_at,
@@ -590,6 +614,32 @@ export class Exporter {
     }));
     if (runs.length) await this.zip.add(`${root}/settings/routine-runs.json`, json(runs));
     await this.exportLibrary(org, root);
+  }
+
+  // Routines: the lists claude.ai's pages ask for, plus each routine named by a run, read by its id
+  // (a project's routines can be missing from the lists).
+  async exportRoutines(org, root) {
+    const h = { headers: triggerHeaders(org.uuid) };
+    const byId = new Map();
+    const tried = [];
+    for (const url of ['/v1/code/triggers?limit=100&tags=cowork-scheduled', '/v1/code/triggers?limit=100&tags=cowork-scheduled&omit_system_prompts=true']) {
+      try { for (const t of listIn(await this.client.json(url, h), ['data', 'triggers'])) if (t?.id && !byId.has(t.id)) byId.set(t.id, t); break; } catch (e) {
+        if (isAbort(e)) throw e;
+        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Settings', 'routines.json', e); break; }
+        tried.push(e);
+      }
+    }
+    const fromRuns = new Set((org.sessions || []).map((x) => x.raw?.trigger_id || x.raw?.trigger?.id).filter(Boolean));
+    for (const id of fromRuns) {
+      if (byId.has(id)) continue;
+      try { const t = await this.client.json(`/v1/code/triggers/${encodeURIComponent(id)}`, h); byId.set(id, t?.trigger || t); } catch (e) {
+        if (isAbort(e)) throw e;
+        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Settings', `routine ${id}`, e);
+        else tried.push(e);
+      }
+    }
+    if (byId.size) await this.zip.add(`${root}/settings/routines.json`, json({ data: [...byId.values()] }));
+    else if (tried.length) this.skipped.push({ organization: org.name, item: 'routines.json', error: errText(tried.at(-1)) });
   }
 
   // Artifacts and Claude Docs in the library: the list, the folders, and each one's record. Their pages
@@ -601,7 +651,7 @@ export class Exporter {
       const seen = new Set();
       let cursor = null;
       for (let page = 0; page < 200; page++) {
-        const body = await this.client.json(`/api/frame/artifacts?rel=all&empty=exclude&limit=48&${q}&with_folder=true&through_folders=true&sort=last_viewed${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        const body = await this.client.json(`/api/frame/artifacts?rel=all&empty=exclude&limit=48&${q}&with_folder=true&through_folders=true&sort=last_viewed${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers: WEB_HEADERS });
         const list = listIn(body, ['artifacts', 'data', 'items', 'results']);
         let fresh = 0;
         for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); fresh++; } }
@@ -619,14 +669,18 @@ export class Exporter {
       const seen = new Set(items.map((a) => a?.uuid || a?.id || a?.slug));
       let cursor = null;
       for (let page = 0; page < 200; page++) {
-        const body = await this.client.json(`/api/frame/frames?limit=48&${q}&view=compact${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        const body = await this.client.json(`/api/frame/frames?limit=48&${q}&view=compact${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers: WEB_HEADERS });
         const list = listIn(body, ['frames', 'data', 'items', 'results', 'artifacts']);
         frames.push(...list);
         for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); } }
         cursor = body?.next_cursor || null;
         if (!cursor || !list.length) break;
       }
-    } catch (e) { if (isAbort(e)) throw e; if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Artifacts and Docs', 'library frames', e); }
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Artifacts and Docs', 'library frames', e);
+      else this.skipped.push({ organization: org.name, item: 'Artifacts and Docs library (compact list)', error: errText(e) });
+    }
     if (frames.length) await this.zip.add(`${root}/library/frames.json`, json(frames));
     if (!items.length) return;
     await this.zip.add(`${root}/library/artifacts.json`, json(items));
@@ -643,6 +697,23 @@ export class Exporter {
       } catch (e) { if (isAbort(e)) throw e; if (!skippable(e)) this.fail(org, 'Artifacts and Docs', name, e); }
     }, () => this.client.signal?.aborted);
   }
+}
+
+// Headers claude.ai's web pages send with their own requests.
+const WEB_HEADERS = { 'anthropic-client-platform': 'web_claude_ai' };
+
+// More places a project's memory may be served from, built from the agent and memory store its
+// record names. claude.ai's pages show none of these, so each is a guess; a refusal is only noted.
+function memoryUrls(channel) {
+  const c = channel?.detail?.channel || channel?.raw || {};
+  const agent = c.agent_id || channel?.raw?.agent_id;
+  const store = channel?.agentRecord?.memory_store_id;
+  return [
+    agent && `/v1/code/memory/agent/${encodeURIComponent(agent)}`,
+    agent && `/v1/code/agents/${encodeURIComponent(agent)}/memory`,
+    store && `/v1/code/memory_stores/${encodeURIComponent(store)}/memories`,
+    store && `/v1/memory_stores/${encodeURIComponent(store)}/memories?beta=true`,
+  ].filter(Boolean);
 }
 
 // The first array in a list answer, under any of the usual keys.

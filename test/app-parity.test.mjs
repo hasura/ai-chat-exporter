@@ -51,13 +51,24 @@ async function fakeFetch(input, init = {}) {
   if (p === `/v1/code/channels/${WORK}`) return ok({ channel: { ...workListed, members: [] } });
   if (p === `/v1/code/channels/${HOME}`) return q.get('include_ended_chat') ? ok({ channel: { id: HOME, name: 'Claude', agent_id: AGENT, channel_session_id: 'cse_home00000000000000', members: [me] } }) : nf();
   if (p === `/v1/code/channels/${WORK}/timeline` || p === `/v1/code/channels/${HOME}/timeline`) return ok({ data: [{ id: 'cmsg_1', body: 'Hi Claude', created_at: '2026-12-01T00:00:00Z' }] });
-  if (p === `/v1/code/channels/${WORK}/files:list` && init.method === 'POST') return ok({ files: [{ path: '/notes/plan.md', size_bytes: 120 }] });
+  // The file list answers one folder at a time, as claude.ai's does.
+  if (p === `/v1/code/channels/${WORK}/files:list` && init.method === 'POST') {
+    const path = JSON.parse(init.body || '{}').path || '';
+    if (!path) return ok({ cursor: '', entries: [{ path: 'Moved chats', is_directory: true, size_bytes: '0' }] });
+    if (path === 'Moved chats') return ok({ cursor: '', entries: [{ path: 'Moved chats/plan.md', is_directory: false, size_bytes: '120' }] });
+    return ok({ cursor: '', entries: [] });
+  }
   if (p === '/v1/code/project-conversions' && q.get('channel_id') === WORK) return ok({ data: [{ conversation_uuid: 'chat-moved', name: 'Moved chat' }] });
-  if (p === `/v1/code/agents/${AGENT}`) return ok({ agent_id: AGENT, name: 'Channel Root', instructions_withheld: true });
+  if (p === `/v1/code/agents/${AGENT}`) return ok({ agent: { id: AGENT, display_name: 'Channel Root', memory_store_id: 'memstore_01X' } });
   // Routines answer only with their beta flag, the way claude.ai asks.
   if (p === '/v1/code/triggers') {
     if (!String(h['anthropic-beta'] || '').includes('ccr-triggers-')) return nf();
-    return ok({ data: [{ id: 'trig_1', name: 'Morning brief', cron_expression: '14 0 * * *', enabled: true }] });
+    // The lists can come back empty for a project's routines; each one is still read by its id.
+    return ok({ data: [], has_more: false });
+  }
+  if (p === '/v1/code/triggers/trig_1') {
+    if (!String(h['anthropic-beta'] || '').includes('ccr-triggers-')) return nf();
+    return ok({ id: 'trig_1', name: 'Morning brief', cron_expression: '14 0 * * *', enabled: true });
   }
   // The library, asked for the way claude.ai's library page asks.
   if (p === '/api/frame/artifacts') return q.get('kind') ? nf() : ok({ artifacts: q.get('cursor') ? [] : [{ uuid: 'art-1', title: 'Audit page', kind: 'page' }] });
@@ -80,7 +91,7 @@ const H = /^Example\/projects-with-threads\/Claude \[/;
 // The comparison table: what claude.ai's own export has, and how the extension's export holds it.
 const table = [
   ['Home "Claude" chat and its messages', () => has(new RegExp(`${H.source}.*project-chat\\.md$`)) && /Hi Claude/.test(text(new RegExp(`${H.source}.*project-chat\\.md$`)))],
-  ['Project file list (names and sizes)', () => /plan\.md/.test(text(new RegExp(`${W.source}.*project-files\\.json$`)))],
+  ['Project file list (names and sizes)', () => /Moved chats\/plan\.md/.test(text(new RegExp(`${W.source}.*project-files\\.json$`)))],
   ['Routines with their schedules', () => /14 0 \* \* \*/.test(text(/^Example\/settings\/routines\.json$/))],
   ['Routine runs', () => /trig_1/.test(text(/^Example\/settings\/routine-runs\.json$/))],
   ['Agents', () => /Channel Root/.test(text(new RegExp(`${W.source}.*agent\\.json$`)))],

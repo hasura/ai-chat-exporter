@@ -190,6 +190,15 @@ async function scanOrg(client, account, org, onProgress) {
           break;
         }
       }
+      // Projects the joined list leaves out (such as your home chat with Claude) may be in a wider list.
+      // These scopes are guesses; a refusal is ignored.
+      for (const scope of ['owned', 'all', 'personal', 'home']) {
+        try {
+          const more = await client.json(`/v1/code/channels?scope=${scope}&include_members=true&include_archived=true&limit=200`, { headers });
+          for (const c of listIn(more)) { const id = c?.id || c?.channel_id; if (id && !byId.has(id)) byId.set(id, c); }
+          for (const id of JSON.stringify(more).match(CHANNEL_IDS) || []) org.namedChannels.add(id);
+        } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
+      }
       org.channels = [...byId.values()].map((c) => ({
         id: c.id || c.channel_id, name: c.name || c.title || c.display_name || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,
       }));
@@ -230,6 +239,7 @@ export function sessionKind(s) {
 }
 
 const CHANNEL_IDS = /\bchan_[A-Za-z0-9]{16,}\b/g;
+const listIn = (body) => (Array.isArray(body) ? body : body?.data || body?.channels || body?.projects || []);
 
 // The project list leaves out some projects, such as your home chat with Claude. Sessions name the
 // project they were made for, so read any project they name that the list did not have.
