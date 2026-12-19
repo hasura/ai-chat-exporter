@@ -119,6 +119,10 @@ export const codeHeaders = (org) => ({
 // Routines and scheduled tasks (/v1/code/triggers) answer only with their own beta flag as well.
 export const triggerHeaders = (org) => ({ ...codeHeaders(org), 'anthropic-beta': 'ccr-byoc-2025-07-29,ccr-triggers-2026-01-30' });
 
+// Claude Duet (claude.ai/duet) asks the same Claude Code endpoints, plus its own under /v1/code/aibo/,
+// and names itself as its own app when it does (seen in claude.ai's own requests).
+export const duetHeaders = (org) => ({ ...codeHeaders(org), 'anthropic-client-app': 'com.anthropic.aibo.web' });
+
 export const orgBase = (org) => `/api/organizations/${org}`;
 
 export const CHAT_QUERY = 'tree=True&rendering_mode=messages&render_all_tools=true&include_inline_comparison=true&renders_source_card=true';

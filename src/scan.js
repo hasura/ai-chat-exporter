@@ -1,5 +1,5 @@
 // Phase 1: find out what the account holds, without downloading any of it yet.
-import { orgBase, codeHeaders, pageAll, ApiError } from './api.js';
+import { orgBase, codeHeaders, duetHeaders, pageAll, ApiError } from './api.js';
 import { pool, sanitize, shortId, errText } from './util.js';
 import { projectIdsIn } from './render.js';
 
@@ -28,7 +28,7 @@ export async function scanAccount(client, onProgress = () => {}) {
     result.orgs.push({
       uuid: o.uuid, name: o.name || 'Organization', dir, capabilities: o.capabilities || [],
       chats: [], projects: [], artifactCount: 0, artifactChats: new Set(), memory: { chars: 0, entries: [] },
-      skills: [], sessions: [], channels: [], namedChannels: new Set(), shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
+      skills: [], sessions: [], channels: [], namedChannels: new Set(), duet: null, duetChannels: new Set(), shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
     });
   }
   await Promise.all(result.orgs.map((org) => scanOrg(client, result.account, org, onProgress)));
@@ -203,6 +203,23 @@ async function scanOrg(client, account, org, onProgress) {
         id: c.id || c.channel_id, name: c.name || c.title || c.display_name || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,
       }));
     }),
+    // Claude Duet (claude.ai/duet). Its home answer names the Duet projects (and your home chat with
+    // Claude); those are read with the other projects, and their Duet parts are added when exported.
+    part('Claude Duet', async () => {
+      const body = await client.json('/v1/code/aibo/project?timeline_limit=200&include_replies=true', { headers: duetHeaders(org.uuid) });
+      org.duet = { home: body };
+      for (const id of JSON.stringify(body || {}).match(CHANNEL_IDS) || []) { org.namedChannels.add(id); org.duetChannels.add(id); }
+      // Duet's rooms are listed only when the project list is asked as Duet (seen in a real export:
+      // the plain list left a Duet room out). Every project it names is read as a Duet project.
+      for (const url of ['/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200', '/v1/code/channels?scope=joined&include_members=true&limit=100']) {
+        try {
+          const list = await client.json(url, { headers: duetHeaders(org.uuid) });
+          org.duet.rooms = list;
+          for (const id of JSON.stringify(list || {}).match(CHANNEL_IDS) || []) { org.namedChannels.add(id); org.duetChannels.add(id); }
+          break;
+        } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
+      }
+    }),
     part('shared links', async () => {
       const s = await client.json(`${B}/shares`);
       org.shares = Array.isArray(s) ? s : [];
@@ -244,11 +261,12 @@ const listIn = (body) => (Array.isArray(body) ? body : body?.data || body?.chann
 // The project list leaves out some projects, such as your home chat with Claude. Sessions name the
 // project they were made for, so read any project they name that the list did not have.
 async function findMoreChannels(client, org) {
-  const headers = codeHeaders(org.uuid);
+  const plain = codeHeaders(org.uuid);
   const known = new Set(org.channels.map((c) => c.id));
   const found = new Set([...(org.namedChannels || [])].filter((id) => !known.has(id)));
   for (const s of org.sessions) for (const id of JSON.stringify(s.raw || {}).match(CHANNEL_IDS) || []) if (!known.has(id)) found.add(id);
   await pool([...found], 3, async (id) => {
+    const headers = org.duetChannels?.has(id) ? duetHeaders(org.uuid) : plain;
     let body = null;
     for (const url of [`/v1/code/channels/${encodeURIComponent(id)}?include_ended_chat=true`, `/v1/code/channels/${encodeURIComponent(id)}`]) {
       try { body = await client.json(url, { headers }); break; } catch (e) {
@@ -269,10 +287,11 @@ const toSessionId = (id) => `session_${String(id).split('_').slice(1).join('_')}
 // A project's chat and threads run as Claude Code sessions, and the plain session list may leave them
 // out. The project's record and its timeline name them, so read those and fetch any session missing.
 async function findChannelSessions(client, org) {
-  const headers = codeHeaders(org.uuid);
+  const plain = codeHeaders(org.uuid);
   const known = new Set(org.sessions.map((x) => x.sessionId));
   const extra = new Map();
   await pool(org.channels, 3, async (ch) => {
+    const headers = org.duetChannels?.has(ch.id) ? duetHeaders(org.uuid) : plain;
     const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; return null; } };
     const detail = ch.detail || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}?include_ended_chat=true`) || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
     const timeline = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200`);
@@ -289,7 +308,7 @@ async function findChannelSessions(client, org) {
   });
   await pool([...extra.values()], 3, async ({ sid, ch }) => {
     try {
-      const got = await client.json(`/v1/code/sessions/${sid}`, { headers });
+      const got = await client.json(`/v1/code/sessions/${sid}`, { headers: org.duetChannels?.has(ch.id) ? duetHeaders(org.uuid) : plain });
       const r = got?.response_shape || got?.session || got || {};
       const id = r.id && String(r.id).startsWith('cse_') ? r.id : `cse_${sid.slice('session_'.length)}`;
       org.sessions.push({

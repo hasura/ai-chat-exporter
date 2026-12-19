@@ -416,6 +416,7 @@ export function createPanel({ version = 'dev' } = {}) {
     if (org.shares.length) {
       kids.push(checkRow({ label: 'Shared links', hint: 'Links you shared, with a snapshot of each chat', meta: fmtNum(org.shares.length), get: () => s.shares, set: (v) => { s.shares = v; } }));
     }
+    if (org.duet) kids.push(checkRow({ label: 'Claude Duet', hint: 'Duet home, other sessions and work settings; each project also gets its Duet tasks, files, threads and routines', meta: fmtNum(org.duetChannels?.size || 0), get: () => s.duet, set: (v) => { s.duet = v; } }));
     kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, plugins, scheduled tasks, environments, and your Artifacts and Docs library', get: () => s.settings, set: (v) => { s.settings = v; } }));
 
     const obody = h('div', { class: 'obody', hidden: !startOpen }, kids);
@@ -442,7 +443,7 @@ export function createPanel({ version = 'dev' } = {}) {
       s.projectKnowledge = new Set(on ? org.projects.map((p) => p.uuid) : []);
       s.sessions = new Set(on ? org.sessions.map((x) => x.id) : []);
       s.channels = new Set(on ? (org.channels || []).map((c) => c.id) : []);
-      for (const k of ['chatFiles', 'artifacts', 'memory', 'skills', 'builtinSkills', 'shares', 'settings']) s[k] = on;
+      for (const k of ['chatFiles', 'artifacts', 'memory', 'skills', 'builtinSkills', 'shares', 'settings', 'duet']) s[k] = on;
     }
     refresh();
   }

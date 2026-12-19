@@ -1,5 +1,5 @@
 // Phase 3: download what was ticked and write it into the zip.
-import { CHAT_QUERY, orgBase, codeHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
+import { CHAT_QUERY, orgBase, codeHeaders, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
 import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
@@ -18,7 +18,7 @@ export class Exporter {
     this.total = 0;
     this.current = '';
     this.index = [];
-    this.counts = { chats: 0, messages: 0, attachments: 0, chatFiles: 0, artifacts: 0, artifactVersions: 0, projects: 0, projectDocs: 0, projectFiles: 0, memoryFiles: 0, skills: 0, sessions: 0, threads: 0, projectsWithThreads: 0, libraryItems: 0, sharedLinks: 0 };
+    this.counts = { chats: 0, messages: 0, attachments: 0, chatFiles: 0, artifacts: 0, artifactVersions: 0, projects: 0, projectDocs: 0, projectFiles: 0, memoryFiles: 0, skills: 0, sessions: 0, threads: 0, projectsWithThreads: 0, duetProjects: 0, libraryItems: 0, sharedLinks: 0 };
     this.dirs = new Set();
     this.lane = Promise.resolve();
     this.authFailures = 0;
@@ -87,7 +87,7 @@ export class Exporter {
     for (const org of scan.orgs) {
       const s = selection.orgs[org.uuid];
       if (!s) continue;
-      this.total += s.chats.size + s.projectKnowledge.size + s.sessions.size + (s.channels?.size || 0) + (s.memory ? 1 : 0) + (s.skills ? 1 : 0) + (s.shares ? 1 : 0) + (s.settings ? 1 : 0);
+      this.total += s.chats.size + s.projectKnowledge.size + s.sessions.size + (s.channels?.size || 0) + (s.memory ? 1 : 0) + (s.skills ? 1 : 0) + (s.shares ? 1 : 0) + (s.settings ? 1 : 0) + (s.duet ? 1 : 0);
     }
     this.total += 1;
     this.emit('Starting');
@@ -130,7 +130,7 @@ export class Exporter {
             project_knowledge: s.projectKnowledge.size, projects_available: o.projects.length,
             claude_code_sessions: o.sessions.filter((x) => x.kind !== 'project' && s.sessions.has(x.id)).length,
             project_threads: o.sessions.filter((x) => x.kind === 'project' && s.sessions.has(x.id)).length, projects_with_threads: s.channels?.size || 0,
-            memory: s.memory, skills: s.skills, builtin_skill_files: s.builtinSkills, shared_links: s.shares, settings: s.settings,
+            duet: !!s.duet, memory: s.memory, skills: s.skills, builtin_skill_files: s.builtinSkills, shared_links: s.shares, settings: s.settings,
           },
         };
       }),
@@ -187,6 +187,7 @@ export class Exporter {
       else await this.exportSession(org, root, sess);
       this.step();
     }
+    if (s.duet) { await this.exportDuet(org, root); this.step(); }
     if (s.shares) { await this.exportShares(org, B, root); this.step(); }
     if (s.settings) { await this.exportSettings(org, B, root); this.step(); }
   }
@@ -457,7 +458,7 @@ export class Exporter {
   // serves them. Each answer is saved as it comes; one that is not available is skipped.
   async exportChannel(org, g) {
     this.emit(`Project: ${g.name}`);
-    const headers = codeHeaders(org.uuid);
+    const headers = org.duetChannels?.has(g.channel.id) ? duetHeaders(org.uuid) : codeHeaders(org.uuid);
     const id = encodeURIComponent(g.channel.id);
     await this.zip.add(`${g.dir}/project.json`, json(g.channel.raw), { date: toDate(g.channel.updated_at) });
     const B = `/v1/code/channels/${id}`;
@@ -551,7 +552,109 @@ export class Exporter {
       await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, pages));
       this.index.push({ org: org.name, project: `Project: ${g.name}`, name: 'Project chat (timeline)', updated_at: g.channel.updated_at || '', path: `${g.dir}/project-chat.md` });
     }
+    await this.exportChannelDuet(org, g, pages);
     this.counts.projectsWithThreads++;
+  }
+
+  // What claude.ai/duet shows for a project, from the requests its own pages make: the project as Duet
+  // sees it, its tasks and decisions, its files, the timeline with replies, each thread's messages and
+  // the routines bound to its chat. A project Duet does not know answers 4xx, and that part is skipped.
+  async exportChannelDuet(org, g, pages = []) {
+    const headers = duetHeaders(org.uuid);
+    const id = encodeURIComponent(g.channel.id);
+    const B = `/v1/code/channels/${id}`;
+    const label = `Project: ${g.name}`;
+    const save = async (file, data) => this.zip.add(`${g.dir}/duet/${file}`, json(data));
+    const quiet = (e) => { if (isAbort(e)) throw e; return e instanceof ApiError && e.status >= 400 && e.status < 500; };
+    const first = async (urls, init = {}) => {
+      let last = null;
+      for (const url of urls) { try { return await this.client.json(url, { headers, ...init }); } catch (e) { if (!quiet(e)) throw e; last = e; } }
+      throw last;
+    };
+    const today = new Date().toISOString().slice(0, 10);
+    const items = [
+      ['duet-project.json', [`/v1/code/aibo/project?channel_id=${id}&timeline_limit=200&include_replies=true&include_takes_hosted_voice_call=true`, `/v1/code/aibo/project?channel_id=${id}&omit_timeline=true&omit_app_fields=true&include_takes_hosted_voice_call=true`]],
+      ['tasks.json', [`/v1/code/aibo/channels/${id}/tasks?limit=200&include_adopted=true&include_chat_stack=true&include_decision_put_aside=true&include_every_decision=true&include_today=true&today_on=${today}`, `/v1/code/aibo/channels/${id}/tasks?limit=200`]],
+      ['timeline-with-replies.json', [`${B}/timeline?limit=200&include_replies=true`]],
+      ['timeline-bound.json', [`${B}/timeline?limit=200&bound_only=true`]],
+    ];
+    let withReplies = null;
+    let any = false;
+    for (const [file, urls] of items) {
+      try {
+        const body = await first(urls);
+        if (file === 'timeline-with-replies.json') withReplies = body;
+        await save(file, body);
+        any = true;
+      } catch (e) { if (!quiet(e)) this.fail(org, label, `duet/${file}`, e); }
+    }
+    // Duet's file list (its own address, not the project page's files:list), a few folders deep.
+    try {
+      const entries = [];
+      const seenPaths = new Set();
+      const walk = async (path, depth) => {
+        const body = await this.client.json(`/v1/code/aibo/channels/${id}/files/list`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(path ? { path } : {}) });
+        for (const f of listIn(body, ['entries', 'files', 'data'])) {
+          const fp = f?.path || f?.name;
+          if (!fp || seenPaths.has(fp)) continue;
+          seenPaths.add(fp);
+          entries.push(f);
+          if ((f.is_directory || f.type === 'directory') && depth < 4) { try { await walk(fp, depth + 1); } catch (e) { if (!quiet(e)) throw e; } }
+        }
+      };
+      await walk('', 0);
+      await save('files.json', { entries });
+      any = true;
+    } catch (e) { if (!quiet(e)) this.fail(org, label, 'duet/files.json', e); }
+    // Each thread's own messages, as the thread opens in Duet (and in the project page).
+    const roots = new Set();
+    for (const page of [...[pages].flat(), withReplies]) {
+      for (const r of page?.data || []) {
+        if (Number(r?.reply_count) > 0 && r.id) roots.add(r.id);
+        if (r?.thread_root_id) roots.add(r.thread_root_id);
+        const ev = String(r?.body ?? '');
+        if (ev.startsWith('{')) { try { const t = JSON.parse(ev)?.thread_root_id; if (t) roots.add(t); } catch { /* plain text */ } }
+      }
+    }
+    await pool([...roots].filter((x) => /^cmsg_/.test(x)), 3, async (root) => {
+      try {
+        const body = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200`, { headers });
+        await save(`threads/${root}.json`, body);
+        const rows = body?.data || body?.messages || [];
+        const head = [pages].flat().flatMap((p) => p?.data || []).find((r) => r?.id === root);
+        const title = sanitize(String(head?.body || rows[0]?.body || root).split('\n')[0], 60) || root;
+        await this.zip.add(`${g.dir}/duet/threads/${root}.md`, timelineToMarkdown(title, [{ data: [...(head ? [head] : []), ...rows] }]).replace(/: project chat$/m, ': thread'));
+        any = true;
+      } catch (e) { if (!quiet(e)) this.fail(org, label, `duet/threads/${root}`, e); }
+    });
+    // Routines bound to the project's own chat session.
+    const routines = [];
+    for (const sid of g.channel.rootSessionIds || []) {
+      const cse = `cse_${String(sid).split('_').slice(1).join('_')}`;
+      try {
+        const body = await this.client.json(`/v1/code/triggers?limit=100&persistent_session_id=${encodeURIComponent(cse)}`, { headers: triggerHeaders(org.uuid) });
+        const list = listIn(body, ['data', 'triggers']);
+        if (list.length) routines.push({ session: cse, triggers: list });
+      } catch (e) { if (!quiet(e)) this.fail(org, label, 'duet/routines.json', e); }
+    }
+    if (routines.length) { await save('routines.json', routines); any = true; }
+    if (any) this.counts.duetProjects = (this.counts.duetProjects || 0) + 1;
+  }
+
+  // Claude Duet's own account-wide parts: its home answer and the lists its pages ask for.
+  async exportDuet(org, root) {
+    this.emit('Claude Duet');
+    const headers = duetHeaders(org.uuid);
+    const quiet = (e) => { if (isAbort(e)) throw e; return e instanceof ApiError && e.status >= 400 && e.status < 500; };
+    if (org.duet?.home) await this.zip.add(`${root}/duet/duet-home.json`, json(org.duet.home));
+    if (org.duet?.rooms) await this.zip.add(`${root}/duet/rooms.json`, json(org.duet.rooms));
+    for (const [file, url] of [['other-sessions.json', '/v1/code/aibo/other-sessions:list'], ['other-work-settings.json', '/v1/code/aibo/other-work-settings:get'], ['browser-windows.json', '/v1/code/aibo/browser-windows:list']]) {
+      try {
+        const body = await this.client.json(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}' });
+        await this.zip.add(`${root}/duet/${file}`, json(body));
+      } catch (e) { if (!quiet(e)) this.fail(org, 'Claude Duet', file, e); else this.skipped.push({ organization: org.name, item: `Claude Duet: ${file}`, error: errText(e) }); }
+    }
+    try { await this.zip.add(`${root}/duet/channel-groups.json`, json(await this.client.json('/v1/code/channel-groups', { headers }))); } catch (e) { if (!quiet(e)) this.fail(org, 'Claude Duet', 'channel-groups.json', e); }
   }
 
   // A project's memory files, as its Memory settings page lists and opens them: the list, then each
@@ -786,10 +889,14 @@ Start with index.md: it links to every exported chat.
         project-chat.md           the project chat as you saw it, from its timeline
         timeline.json             the project chat's messages and thread starts, as claude.ai returns them
         attachments.json, pull-requests.json
+        duet/                     the project as Claude Duet shows it: duet-project.json, tasks.json
+                                  (tasks and decisions), files.json, timeline-with-replies.json,
+                                  routines.json, and threads/<id>.md and .json with each thread's messages
         project-chat/             the project's own chat with Claude
         threads/<date> <title> [id]/
           thread.md               your messages and Claude's replies, as you saw them
           transcript.md           the full working log; events.jsonl holds every raw event
+      duet/                       Claude Duet's home answer, its rooms list, other sessions, work settings and browser windows
       shared-links/               the links you shared and a snapshot of each shared chat
       settings/                   styles, connectors, plugins, preferences, Claude Code scheduled tasks,
                                   routines and their runs, and cloud environments (these can hold

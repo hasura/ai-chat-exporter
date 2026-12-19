@@ -18,6 +18,7 @@ export function defaultSelection(scan) {
       builtinSkills: false,
       shares: true,
       settings: true,
+      duet: true,
     };
   }
   return sel;
@@ -28,7 +29,7 @@ export function emptySelection(scan) {
   for (const org of scan.orgs) {
     sel.orgs[org.uuid] = {
       chats: new Set(), projectKnowledge: new Set(), sessions: new Set(), channels: new Set(),
-      chatFiles: false, artifacts: false, memory: false, skills: false, builtinSkills: false, shares: false, settings: false,
+      chatFiles: false, artifacts: false, memory: false, skills: false, builtinSkills: false, shares: false, settings: false, duet: false,
     };
   }
   return sel;
@@ -55,6 +56,7 @@ export function summarize(scan, sel) {
     if (s.skills && org.skills.length) t.extras++;
     if (s.shares && org.shares.length) t.extras++;
     if (s.settings) t.extras++;
+    if (s.duet && org.duet) t.extras++;
   }
   t.anything = t.chats + t.projects + t.sessions + t.threads + t.extras > 0;
   return t;
