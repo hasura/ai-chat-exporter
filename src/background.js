@@ -1,10 +1,13 @@
 // Toolbar button: open the export panel on the claude.ai tab. If the current tab is not claude.ai,
 // open claude.ai in a new tab and show the panel there.
 import { NAME } from './brand.js';
+import { installRecorder } from './recorder.js';
 
 const CLAUDE = /^https:\/\/claude\.ai\//;
 
-function showPanel(tabId) {
+async function showPanel(tabId) {
+  // The request log (see recorder.js) starts with the panel; it only lives in this tab's memory.
+  try { await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: installRecorder }); } catch (e) { console.warn(`${NAME} could not start its request log:`, e); }
   return chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
 }
 

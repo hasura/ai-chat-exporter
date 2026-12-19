@@ -60,17 +60,32 @@ For each workspace (personal and team) on the account:
 - Files in chats: your uploads and the files Claude created
 - Artifacts, with every version
 - Projects: instructions, knowledge documents and files, project memory, and the project's chats
-- Claude Code sessions (on the web): the session record, the full event log, and a transcript
+- Claude Code sessions (on the web): the session record, the full event log, and a transcript.
+  This includes runs started by scheduled tasks and Cowork sessions, which claude.ai's own session
+  list leaves out
+- Projects with threads: the project's own chat and each thread, with `thread.md` (your messages
+  and Claude's replies as you saw them), the full work log, the project's details, members, agent,
+  and the chats moved into it. Your home chat with Claude is included too. Project memory is saved
+  when claude.ai answers for it; otherwise `manifest.json` lists it under `not_available`
 - Memory, including the individual memory files
 - Skills: the list, and the `.skill` file of each skill you added (built-in ones on request)
 - Shared links, with a snapshot of each shared chat
-- Settings: profile, styles, connectors, preferences
+- Settings: profile, styles, connectors, preferences, Claude Code scheduled tasks, routines and
+  a list of their runs, and cloud environments
+- Library: your Artifacts and Claude Docs, the folders, and each item's record
+
+Some data in claude.ai's own export (your home chat with Claude, project memory, the library,
+sign-in history) comes from addresses this extension does not know yet. Under "Help find missing
+data" in the panel, "Save request log" saves the addresses, statuses and headers of the requests
+claude.ai's own pages made in that tab, with sign-in details left out and no chat content, so they
+can be added.
 
 The zip opens with `index.md`, which links to every exported chat, and `manifest.json`, which
 records what was selected, the counts, and anything that could not be downloaded.
 
 The zip holds private data: your chats and files, your name and email address, and your settings
-as claude.ai returns them, including the definitions of connectors you added. Store and share it
+as claude.ai returns them, including the definitions of connectors you added and the environment
+variables of your Claude Code cloud environments. Store and share it
 with that in mind.
 
 ## Limits
@@ -102,7 +117,15 @@ with that in mind.
 
     npm install
     node build.mjs        # writes the loadable extension to dist/
-    node test/zip.test.mjs && node test/api.test.mjs
+    npm test              # builds, then runs every test (the panel test needs Chrome; set CHROME to its path)
+
+To check a real export against claude.ai's own export (Settings, Export data), put the app's
+`*-000.zip` files in one folder and run
+
+    python3 -I test/compare_with_app_export.py <folder with the app's zips> <extension zip>
+
+It prints the comparison table, lists each item the extension's zip is missing, and exits with 1
+if any row is short.
 
 `src/` holds the code: `scan.js` (what the account holds), `selection.js` (what is ticked),
 `export.js` (downloads into the zip), `zip.js` (streaming zip writer with ZIP64), `render.js`

@@ -1,4 +1,5 @@
 // The panel: scan the account, let the user tick what to download, then export it.
+import { readRequestLog } from './recorder.js';
 import { Client } from './api.js';
 import { scanAccount, sizeChats } from './scan.js';
 import { defaultSelection, summarize, summaryText } from './selection.js';
@@ -119,6 +120,7 @@ export function createPanel({ version = 'dev' } = {}) {
   let exportAc = null;
   let exporting = false;
   let phase = 'scan';
+  let saveMsg = '';
   let refreshTimer = null;
   const updaters = new Set();
 
@@ -352,15 +354,45 @@ export function createPanel({ version = 'dev' } = {}) {
 
     const hasMemory = org.memory.chars > 0 || org.memory.entries.length > 0;
     kids.push(h('div', { class: 'grp', text: 'Also in this workspace' }));
-    if (org.sessions.length) {
+    const codeSessions = org.sessions.filter((x) => x.kind !== 'project');
+    const KIND = { scheduled: 'scheduled task', cowork: 'Cowork' };
+    if (codeSessions.length) {
+      const picked = () => codeSessions.filter((x) => s.sessions.has(x.id)).length;
       kids.push(checkRow({
-        label: 'Claude Code sessions', hint: 'Each session with its full event log',
-        meta: () => `${fmtNum(s.sessions.size)} of ${fmtNum(org.sessions.length)}`,
-        get: () => tri(s.sessions.size, org.sessions.length),
-        set: (v) => { s.sessions = new Set(v ? org.sessions.map((x) => x.id) : []); },
-        body: () => org.sessions.map((x) => checkRow({
-          label: x.title, user: true, meta: day(x.updated_at || x.created_at),
+        label: 'Claude Code sessions', hint: 'Each session with its full event log, including scheduled task and Cowork runs',
+        meta: () => `${fmtNum(picked())} of ${fmtNum(codeSessions.length)}`,
+        get: () => tri(picked(), codeSessions.length),
+        set: (v) => { for (const x of codeSessions) { if (v) s.sessions.add(x.id); else s.sessions.delete(x.id); } },
+        body: () => codeSessions.map((x) => checkRow({
+          label: x.title, user: true, meta: [KIND[x.kind], day(x.updated_at || x.created_at)].filter(Boolean).join(' \u00b7 '),
           get: () => s.sessions.has(x.id), set: (v) => { if (v) s.sessions.add(x.id); else s.sessions.delete(x.id); },
+        })),
+      }));
+    }
+    const groups = org.threadGroups || [];
+    if (groups.length) {
+      const ids = (g) => g.sessions.map((x) => x.id);
+      const pickedIn = (g) => ids(g).filter((id) => s.sessions.has(id)).length + (g.channel && s.channels.has(g.channel.id) ? 1 : 0);
+      const sizeOf = (g) => g.sessions.length + (g.channel ? 1 : 0);
+      const setGroup = (g, v) => {
+        for (const id of ids(g)) { if (v) s.sessions.add(id); else s.sessions.delete(id); }
+        if (g.channel) { if (v) s.channels.add(g.channel.id); else s.channels.delete(g.channel.id); }
+      };
+      const all = () => groups.reduce((n, g) => n + sizeOf(g), 0);
+      const picked = () => groups.reduce((n, g) => n + pickedIn(g), 0);
+      const threadCount = groups.reduce((n, g) => n + g.threads.length, 0);
+      kids.push(checkRow({
+        label: 'Projects with threads', hint: 'Each project\u2019s chat and threads: your messages, Claude\u2019s replies and the full work log',
+        meta: `${plural(groups.length, 'project')} \u00b7 ${plural(threadCount, 'thread')}`,
+        get: () => tri(picked(), all()),
+        set: (v) => { for (const g of groups) setGroup(g, v); },
+        body: () => groups.map((g) => checkRow({
+          label: g.name, user: true, meta: `${plural(g.threads.length, 'thread')}`,
+          get: () => tri(pickedIn(g), sizeOf(g)), set: (v) => setGroup(g, v),
+          body: g.sessions.length ? () => g.sessions.map((x) => checkRow({
+            label: x === g.root ? 'Project chat' : x.title, user: x !== g.root, meta: day(x.updated_at || x.created_at),
+            get: () => s.sessions.has(x.id), set: (v) => { if (v) s.sessions.add(x.id); else s.sessions.delete(x.id); },
+          })) : undefined,
         })),
       }));
     }
@@ -384,7 +416,8 @@ export function createPanel({ version = 'dev' } = {}) {
     if (org.shares.length) {
       kids.push(checkRow({ label: 'Shared links', hint: 'Links you shared, with a snapshot of each chat', meta: fmtNum(org.shares.length), get: () => s.shares, set: (v) => { s.shares = v; } }));
     }
-    kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, preferences', get: () => s.settings, set: (v) => { s.settings = v; } }));
+    if (org.duet) kids.push(checkRow({ label: 'Claude Duet', hint: 'Duet home, other sessions and work settings; each project also gets its Duet tasks, files, threads and routines', meta: fmtNum(org.duetChannels?.size || 0), get: () => s.duet, set: (v) => { s.duet = v; } }));
+    kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, plugins, scheduled tasks, environments, and your Artifacts and Docs library', get: () => s.settings, set: (v) => { s.settings = v; } }));
 
     const obody = h('div', { class: 'obody', hidden: !startOpen }, kids);
     const ometa = h('span', { class: 'ometa' });
@@ -409,7 +442,8 @@ export function createPanel({ version = 'dev' } = {}) {
       s.chats = new Set(on ? org.chats.map((c) => c.uuid) : []);
       s.projectKnowledge = new Set(on ? org.projects.map((p) => p.uuid) : []);
       s.sessions = new Set(on ? org.sessions.map((x) => x.id) : []);
-      for (const k of ['chatFiles', 'artifacts', 'memory', 'skills', 'builtinSkills', 'shares', 'settings']) s[k] = on;
+      s.channels = new Set(on ? (org.channels || []).map((c) => c.id) : []);
+      for (const k of ['chatFiles', 'artifacts', 'memory', 'skills', 'builtinSkills', 'shares', 'settings', 'duet']) s[k] = on;
     }
     refresh();
   }
@@ -420,19 +454,19 @@ export function createPanel({ version = 'dev' } = {}) {
     updaters.clear();
     const sum = h('div', { class: 'sum' });
     const note = h('div', { class: 'note' });
-    const go = h('button', { class: 'btn primary', text: 'Download', onclick: () => startExport() });
+    const go = h('button', { class: 'btn primary', text: 'Download', onclick: () => startExport((msg) => { saveMsg = msg; refresh(); }) });
     const presets = h('div', { class: 'presets' }, 'Tick:',
       h('button', { class: 'link', text: 'My things', title: 'Everything of yours; teammates\u2019 projects left out', onclick: () => applyPreset('mine') }),
       h('button', { class: 'link', text: 'Everything', onclick: () => applyPreset('all') }),
       h('button', { class: 'link', text: 'Nothing', onclick: () => applyPreset('none') }));
     const busiest = scan.orgs.reduce((a, b) => (b.chats.length + b.projects.length > a.chats.length + a.projects.length ? b : a), scan.orgs[0]);
-    setView([presets, scan.orgs.map((org) => orgSection(org, scan.orgs.length === 1 || org === busiest))],
+    setView([presets, scan.orgs.map((org) => orgSection(org, scan.orgs.length === 1 || org === busiest)), helpFix()],
       [sum, note, h('div', { class: 'acts' }, go)], true);
     updaters.add(() => {
       const t = summarize(scan, sel);
       sum.textContent = summaryText(t);
       const sizing = scan.orgs.some((o) => o.sizing.state === 'running');
-      note.textContent = !t.anything ? 'Tick something to download.'
+      note.textContent = saveMsg && t.anything ? saveMsg : !t.anything ? 'Tick something to download.'
         : sizing ? 'Still adding up file sizes. You can start now.'
           : 'One zip, saved where you choose. Nothing in your account is changed.';
       go.disabled = !t.anything;
@@ -440,17 +474,40 @@ export function createPanel({ version = 'dev' } = {}) {
     refresh();
   }
 
+  // Some data claude.ai's own export has is served from addresses this extension does not know yet.
+  // The request log lists the addresses claude.ai's pages ask, so they can be added.
+  function helpFix() {
+    const status = h('div', { class: 'hint' });
+    const saveLog = h('button', { class: 'btn', text: 'Save request log', onclick: async () => {
+      saveLog.disabled = true;
+      const log = await readRequestLog();
+      saveAs(new Blob([JSON.stringify(log, null, 2)], { type: 'application/json' }), `claude-request-log-${new Date().toISOString().slice(0, 10)}.json`);
+      status.textContent = `Saved ${log.requests.length + log.earlier.length} requests. Nothing from your chats is in it: only addresses, statuses and headers, with sign-in details left out.`;
+      saveLog.disabled = false;
+    } });
+    return h('details', { class: 'helpfix' },
+      h('summary', { text: 'Help find missing data' }),
+      h('div', { class: 'hint', text: 'Some parts (your home chat with Claude, project memory, the library, sign-in history) come from addresses this extension does not know yet. Keep this panel open, then use claude.ai\u2019s own menus (not the address bar) to open each of those pages. Come back and save the log: it lists the addresses claude.ai asked.' }),
+      h('div', { class: 'acts' }, saveLog), status);
+  }
+
   // ---- export -----------------------------------------------------------------------------
 
   const warnLeaving = (e) => { e.preventDefault(); e.returnValue = ''; };
 
-  async function startExport() {
+  async function startExport(say = () => {}) {
     if (exporting) return;
     const picked = summarize(scan, sel);
     if (!picked.anything) return;
     const fileName = `claude-export-${new Date().toISOString().slice(0, 10)}.zip`;
+    // Say what is happening: the save window can open behind other windows or on another desktop.
+    say('Choose where to save the zip in the save window. If you do not see it, look behind this window.');
     const target = await openTarget(fileName); // must be the first await: the save dialog needs the click
-    if (!target) return;
+    say('');
+    if (!target) {
+      say('The save window was closed, so nothing was downloaded. Click Download to try again.');
+      return;
+    }
 
     sizeAc?.abort();
     const ac = new AbortController();
@@ -532,7 +589,7 @@ export function createPanel({ version = 'dev' } = {}) {
   const COUNT_LABELS = [
     ['chats', 'Chats'], ['messages', 'Messages'], ['chatFiles', 'Files'], ['attachments', 'Pasted documents'], ['artifacts', 'Artifacts'],
     ['artifactVersions', 'Artifact versions'], ['projects', 'Projects'], ['projectDocs', 'Project documents'], ['projectFiles', 'Project files'],
-    ['sessions', 'Claude Code sessions'], ['memoryFiles', 'Memory files'], ['skills', 'Skill files'], ['sharedLinks', 'Shared links'],
+    ['sessions', 'Claude Code sessions'], ['threads', 'Project threads'], ['libraryItems', 'Artifacts and Docs'], ['memoryFiles', 'Memory files'], ['skills', 'Skill files'], ['sharedLinks', 'Shared links'],
   ];
 
   function showOutcome(outcome, target, elapsed) {
